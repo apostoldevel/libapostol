@@ -147,11 +147,22 @@ public:
     /// Kept as a no-op so callers need not change; there is nothing left to do here.
     void sign_out();
 
+    /// The refusal of a session by api.authorize, as execute_action reports it: the
+    /// batch stops with this SQLSTATE before the action, and the error text holds
+    /// k_refused_text followed by the database's message.
+    static constexpr std::string_view k_refused_state = "TS401";
+    static constexpr std::string_view k_refused_text  = "the bot session is refused by api.authorize";
+
     /// Execute api.authorize(session) + api.execute_object_action(id, action) under
     /// an explicit session. Use this whenever the object was found by enumerating:
     /// act in the scope you found it in, not in whichever one happens to be first.
     /// `retry` as in PgPool::execute: by default an action lost with the connection
     /// after it went out is reported, not sent again.
+    ///
+    /// A session api.authorize does not accept stops the batch before the action
+    /// (k_refused_state): the action is not executed, and the refusal reaches
+    /// on_error, or on_result as a failed first result when on_error is empty. The
+    /// first refusal of each session is written to the diagnostics log once.
     void execute_action(std::string_view session,
                         const std::string& id, std::string_view action,
                         PgQuery::ResultHandler    on_result,
@@ -188,8 +199,13 @@ private:
     std::string          last_error_;
     detail::SignInReport report_;
 
+    // Sessions whose refusal by api.authorize has been written to the log.
+    std::vector<std::string> refused_;
+
     void failed(std::string why);
     void obtained();
+    void on_refused(const std::string& session, std::string_view error);
+    void on_accepted(const std::string& session);
 #endif
 
     static constexpr auto k_refresh_interval = std::chrono::hours(24);

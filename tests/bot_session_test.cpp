@@ -9,10 +9,20 @@
 //   3. a BotSession destroyed with its sign-in in flight: the late answer
 //      leaves the memory it occupied untouched;
 //   4. a ServiceToken destroyed with its request in flight: the same.
+//   5. execute_action under a session api.authorize refuses: the batch stops
+//      before the action (the action is never executed), the refusal reaches
+//      on_error — or on_result as a failed first result, TS401, without one —
+//      and the log holds one line for the session however often it is refused;
+//      an accepted session runs the action as before, and a refused one
+//      accepted later is written as such once.
 //
 // A child process plays a server: the sign-in batch is answered by the case its
 // client id names ("case<N>"), each one counted on a pipe; daemon.token answers
-// a token; the answer to a client id holding "slow" comes 300 ms late.
+// a token; the answer to a client id holding "slow" comes 300 ms late. An
+// action batch is answered as PostgreSQL would: under "bot-s2" — refused for
+// its first k_refusals batches — with TS401, provided the batch checks the
+// authorize result before the action; a batch that does not is answered with
+// both results, and the action counted as executed under a refused session.
 // std::chrono::steady_clock::now() is defined in this binary — the monotonic
 // clock plus an offset the test moves.
 //
@@ -34,6 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -153,8 +164,63 @@ const std::vector<std::vector<std::string>> k_sessions{
 
 constexpr std::size_t k_login_null = 3;
 
+// "bot-s2" is refused by api.authorize for this many action batches.
+constexpr int k_refusals = 4;
+
+// ErrorResponse: severity, SQLSTATE, message, and the CONTEXT a RAISE in a DO
+// block carries.
+std::string error_response(const std::string& state, const std::string& text)
+{
+    std::string body;
+    body += 'S'; body += "ERROR"; body += '\0';
+    body += 'V'; body += "ERROR"; body += '\0';
+    body += 'C'; body += state;   body += '\0';
+    body += 'M'; body += text;    body += '\0';
+    body += 'W'; body += "PL/pgSQL function inline_code_block line 9 at RAISE"; body += '\0';
+    body += '\0';
+    return message('E', body);
+}
+
+// The session x'y\z$$;-- as it must reach the server: quoted as a literal
+// inside the block, and the block quoted as a literal again.
+const std::string k_odd_quoted = R"(api.authorize(E''x''''y\\\\z$$;--''))";
+
+// The action batch. On the pipe: 'A' — an action executed under an accepted
+// session; 'X' — under a refused one; 'R' — the batch stopped at the check;
+// 'Q' — the odd session arrived quoted as it must. "stranger" is always refused.
+void answer_action(int fd, int count_fd, const std::string& m, int& refusals)
+{
+    const auto action = m.find("api.execute_object_action(");
+    const auto check  = m.find("RAISE EXCEPTION USING ERRCODE = ''TS401''");
+    const bool checked = check != std::string::npos && check < action;
+    const bool stranger = m.find("stranger") != std::string::npos;
+    const bool refused = stranger || (m.find("bot-s2") != std::string::npos && refusals < k_refusals);
+
+    if (m.find(k_odd_quoted) != std::string::npos)
+        write_all(count_fd, "Q");
+
+    if (refused) {
+        if (!stranger)
+            ++refusals;
+        if (checked) {
+            write_all(count_fd, "R");
+            write_all(fd, error_response("TS401", "the bot session is refused by api.authorize: "
+                                                  "Session not found")
+                              + k_ready);
+            return;
+        }
+    }
+
+    write_all(count_fd, refused ? "X" : "A");
+    write_all(fd, (checked ? message('C', std::string("DO\0", 3))
+                           : result({refused ? "f" : "t"}))
+                      + result({R"({"ok":true})"}) + k_ready);
+}
+
 [[noreturn]] void serve(int listen_fd, int count_fd)
 {
+    int refusals = 0;
+
     for (;;) {
         const int fd = ::accept(listen_fd, nullptr, nullptr);
         if (fd < 0)
@@ -192,6 +258,8 @@ constexpr std::size_t k_login_null = 3;
                                   + result(n < k_sessions.size() ? k_sessions[n]
                                                                  : std::vector<std::string>{})
                                   + k_ready);
+            } else if (m.find("api.execute_object_action(") != std::string::npos) {
+                answer_action(fd, count_fd, m, refusals);
             } else if (m.find("daemon.token(") != std::string::npos) {
                 write_all(fd, result({R"({"access_token":"tok","session":"s","expires_in":3600})"})
                                   + k_ready);
@@ -239,18 +307,30 @@ struct Server
         return true;
     }
 
-    // Sign-in batches the server has answered since the last call.
-    int logins()
+    // What the server has answered since the last drain, by its mark.
+    std::string marks;
+
+    void drain()
     {
-        int  n = 0;
         char buf[64];
         for (;;) {
             const ssize_t r = ::read(count_fd, buf, sizeof buf);
             if (r <= 0)
-                return n;
-            n += static_cast<int>(r);
+                return;
+            marks.append(buf, static_cast<std::size_t>(r));
         }
     }
+
+    int take(char mark)
+    {
+        drain();
+        const auto n = std::count(marks.begin(), marks.end(), mark);
+        std::erase(marks, mark);
+        return static_cast<int>(n);
+    }
+
+    // Sign-in batches the server has answered since the last call.
+    int logins() { return take('L'); }
 
     ~Server()
     {
@@ -352,6 +432,130 @@ void sign_in(Server& srv)
     EventLoop::unset_diagnostics(&diag);
 }
 
+// ─── 5. an action under a refused session ───────────────────────────────────
+
+struct Outcome
+{
+    int         results{0};
+    int         errors{0};
+    std::string error;
+    std::string first_state;
+};
+
+void act(EventLoop& loop, BotSession& bot, const std::string& session, Outcome& out,
+         bool with_error_handler = true)
+{
+    out = {};
+    PgQuery::ExceptionHandler on_error;
+    if (with_error_handler)
+        on_error = [&out](std::string_view e) { ++out.errors; out.error = std::string(e); };
+
+    bot.execute_action(session, "00000000-0000-0000-0000-000000000001", "done",
+        [&out](std::vector<PgResult> r) {
+            ++out.results;
+            if (!r.empty() && !r[0].ok() && r[0].sqlstate() != nullptr)
+                out.first_state = r[0].sqlstate();
+        },
+        std::move(on_error));
+
+    for (int i = 0; i < 40 && out.results == 0 && out.errors == 0; ++i)
+        loop.run_for(50ms);
+}
+
+std::size_t occurrences(const std::string& text, const std::string& what)
+{
+    std::size_t n = 0;
+    for (auto at = text.find(what); at != std::string::npos; at = text.find(what, at + 1))
+        ++n;
+    return n;
+}
+
+void refused_action(Server& srv)
+{
+    std::string said;
+    Logger      diag;
+    diag.add_target(std::make_unique<Capture>(&said));
+    EventLoop::set_diagnostics(&diag);
+
+    {
+        EventLoop loop;
+        PgPool    pool{loop, srv.conninfo, 1, 1};
+        pool.set_reset({});
+        pool.start();
+
+        BotSession bot(pool, "BotSessionTest/1.0", "127.0.0.1");
+        bot.set_credentials("case0", "secret");
+        round(loop, bot);
+        srv.logins();
+        check(bot.valid() && bot.sessions().size() == 2, "action: signed in, two sessions");
+        said.clear();
+
+        Outcome out;
+        act(loop, bot, "bot-s1", out);
+        check(out.results == 1 && out.errors == 0, "accepted session: the result handler is called");
+        check(srv.take('A') == 1, "accepted session: the action is executed");
+
+        act(loop, bot, "bot-s2", out);
+        check(srv.take('X') == 0, "refused session: the action is not executed");
+        check(srv.take('R') == 1, "refused session: the batch stops at the check");
+        check(out.errors == 1 && out.results == 0, "refused session: the error handler is called");
+        check(out.error.find(std::string(BotSession::k_refused_text)) != std::string::npos,
+              "refused session: the error names the refusal (" + out.error + ")");
+        check(occurrences(said, "session 2 of 2 is refused") == 1,
+              "refused session: one line in the log");
+        check(said.find("bot-s2") == std::string::npos,
+              "refused session: the log does not hold the session code");
+        check(said.find("under it: the bot session is refused by api.authorize: Session not found\n")
+                  != std::string::npos,
+              "refused session: the line ends with the database's message, no CONTEXT");
+
+        act(loop, bot, "bot-s2", out);
+        act(loop, bot, "bot-s2", out);
+        check(srv.take('X') == 0 && srv.take('R') == 2, "refused again: the action is not executed");
+        check(occurrences(said, "of 2 is refused, no action") == 1, "refused again: still one line in the log");
+
+        act(loop, bot, "bot-s2", out, /*with_error_handler=*/false);
+        check(srv.take('X') == 0 && srv.take('R') == 1,
+              "refused, no error handler: the action is not executed");
+        check(out.results == 1 && out.first_state == BotSession::k_refused_state,
+              "refused, no error handler: a failed first result, TS401 (" + out.first_state + ")");
+        check(occurrences(said, "of 2 is refused, no action") == 1, "refused, no error handler: no new line");
+
+        act(loop, bot, "bot-s1", out);
+        check(srv.take('A') == 1 && out.results == 1, "the other session is not affected");
+
+        // A session the bot does not hold: refused the same way, one line,
+        // the same text from either handler.
+        said.clear();
+        act(loop, bot, "stranger", out, /*with_error_handler=*/false);
+        act(loop, bot, "stranger", out);
+        act(loop, bot, "stranger", out);
+        check(srv.take('X') == 0 && srv.take('R') == 3, "not held: the action is not executed");
+        check(occurrences(said, "does not hold is refused") == 1, "not held: one line in the log");
+        check(said.find("under it: the bot session is refused by api.authorize: Session not found\n")
+                  != std::string::npos,
+              "not held: the same text without an error handler");
+        check(said.find("stranger") == std::string::npos, "not held: the log does not hold the code");
+
+        // Quoting: a session holding a quote, a backslash and a dollar quote
+        // reaches api.authorize as itself.
+        act(loop, bot, "x'y\\z$$;--", out);
+        check(srv.take('Q') == 1 && srv.take('A') == 1 && out.results == 1,
+              "odd session: quoted twice as it must, the batch runs as one");
+
+        act(loop, bot, "bot-s2", out);
+        check(srv.take('A') == 1 && out.results == 1 && out.errors == 0,
+              "accepted later: the action is executed");
+        check(occurrences(said, "session 2 of 2 is accepted again") == 1,
+              "accepted later: one line in the log");
+        act(loop, bot, "bot-s2", out);
+        check(srv.take('A') == 1 && occurrences(said, "accepted again") == 1,
+              "accepted later: no further line");
+    }
+
+    EventLoop::unset_diagnostics(&diag);
+}
+
 // ─── 3, 4. the owner gone with a request in flight ──────────────────────────
 //
 // Run in a child: the object is built in a buffer, destroyed, and the buffer
@@ -439,6 +643,7 @@ int main()
     }
 
     sign_in(srv);
+    refused_action(srv);
     owner_gone(srv);
 
     if (g_failed) {

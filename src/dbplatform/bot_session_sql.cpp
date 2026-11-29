@@ -224,6 +224,10 @@ void BotSession::refresh_if_needed()
             const bool got = !found.empty();
             if (got) {
                 sessions_ = std::move(found);
+                // A refusal is remembered only for a session still held.
+                std::erase_if(refused_, [this](const std::string& s) {
+                    return std::find(sessions_.begin(), sessions_.end(), s) == sessions_.end();
+                });
                 expiry_ = std::chrono::steady_clock::now() + k_refresh_interval;
                 obtained();
             } else {
@@ -340,15 +344,159 @@ void BotSession::execute_action(std::string_view session,
         return;
     }
 
+    // api.authorize answers a session it does not accept with a row
+    // (authorized = false), not with an error, and a plain SELECT of it lets the
+    // next statement run regardless. The check turns that row into an error, so
+    // the simple-query batch stops there and the action is not executed. It still
+    // gives one result, as the SELECT did: the result count is the same.
+    //
+    // The body is a string literal, not a dollar quote: the session comes from
+    // the caller, and a literal quoted twice cannot end early whatever it holds.
+    //
+    // An error raised inside api.authorize is raised again from the block with
+    // its SQLSTATE and message only. Left alone, its CONTEXT would quote the
+    // inner statement, session code included — and that text reaches the error
+    // handler, which callers log.
+    const std::string check = fmt::format(
+        "DECLARE a record;\n"
+        "BEGIN\n"
+        "  BEGIN\n"
+        "    SELECT * INTO a FROM api.authorize({});\n"
+        "  EXCEPTION WHEN OTHERS THEN\n"
+        "    RAISE EXCEPTION USING ERRCODE = SQLSTATE, MESSAGE = SQLERRM;\n"
+        "  END;\n"
+        "  IF NOT coalesce(a.authorized, false) THEN\n"
+        "    RAISE EXCEPTION USING ERRCODE = '{}', MESSAGE = '{}: ' || coalesce(a.message, '');\n"
+        "  END IF;\n"
+        "END",
+        pq_quote_literal(session), k_refused_state, k_refused_text);
+
     auto sql = fmt::format(
-        "SELECT * FROM api.authorize({});\n"
+        "DO {};\n"
         "SELECT * FROM api.execute_object_action({}::uuid, {})",
-        pq_quote_literal(session),
+        pq_quote_literal(check),
         pq_quote_literal(id),
         pq_quote_literal(action));
 
+    // The caller's handlers, wrapped to see the outcome of the check. An empty
+    // error handler stays empty: the pool hands a failed batch to on_result
+    // only when there is none.
+    const std::weak_ptr<int> alive = alive_;
+    std::string held(session);
+
+    PgQuery::ResultHandler result_handler =
+        [this, alive, held, on_result = std::move(on_result)](std::vector<PgResult> results) {
+            if (!alive.expired() && !results.empty()) {
+                const char* state = results[0].ok() ? nullptr : results[0].sqlstate();
+                if (results[0].ok())
+                    on_accepted(held);
+                else if (state != nullptr && k_refused_state == state) {
+                    const char* raw = results[0].error_message();
+                    on_refused(held, raw != nullptr ? raw : "");
+                }
+            }
+            if (on_result)
+                on_result(std::move(results));
+        };
+
+    PgQuery::ExceptionHandler error_handler;
+    if (on_error) {
+        error_handler =
+            [this, alive, held, on_error = std::move(on_error)](std::string_view error) {
+                if (!alive.expired() && error.find(k_refused_text) != std::string_view::npos)
+                    on_refused(held, error);
+                on_error(error);
+            };
+    }
+
     // quiet: the statement carries the bot's session code.
-    pool_.execute(sql, std::move(on_result), std::move(on_error), /*quiet=*/true, retry);
+    pool_.execute(sql, std::move(result_handler), std::move(error_handler), /*quiet=*/true, retry);
+}
+
+// ─── on_refused / on_accepted ────────────────────────────────────────────────
+//
+// A refused session does not mend by being asked again, and every caller that
+// tries an action under it gets the refusal. One line per session, the first
+// time; one more when it is accepted again. Acceptance is seen only in a batch
+// delivered as a result: one that fails after the check reaches an error
+// handler as text, which does not tell a failed action from a lost connection,
+// and the session stays remembered until an action under it succeeds or the
+// next sign-in. Never the session code itself: it is a credential — its place
+// among sessions() instead.
+
+namespace
+{
+
+// The refusal as one line, the same from either handler: from the fixed text
+// through the database's message, without libpq's severity, the CONTEXT that
+// follows (a line of its own in the raw text, folded in after "; " when the
+// pool hands it to an error handler) or the SQLSTATE.
+std::string_view refusal_reason(std::string_view text)
+{
+    const auto at = text.find(BotSession::k_refused_text);
+    if (at == std::string_view::npos)
+        return text;
+
+    text.remove_prefix(at);
+    for (const std::string_view stop : {std::string_view("\n"),
+                                        std::string_view("; PL/pgSQL function inline_code_block")}) {
+        if (const auto end = text.find(stop); end != std::string_view::npos)
+            text = text.substr(0, end);
+    }
+    return text;
+}
+
+// Sessions remembered as refused, held or not: past this many, a refusal of
+// one more is not written until the next sign-in prunes those no longer held.
+constexpr std::size_t k_refused_kept = 64;
+
+} // namespace
+
+void BotSession::on_refused(const std::string& session, std::string_view error)
+{
+    if (std::find(refused_.begin(), refused_.end(), session) != refused_.end())
+        return;
+    if (refused_.size() >= k_refused_kept)
+        return;
+
+    refused_.push_back(session);
+
+    Logger* log = EventLoop::diagnostics();
+    if (log == nullptr)
+        return;
+
+    const auto reason = refusal_reason(error);
+    const auto it     = std::find(sessions_.begin(), sessions_.end(), session);
+
+    try {
+        if (it == sessions_.end())
+            // A session the bot does not hold (any more): no place among
+            // sessions() to name it by. Forgotten at the next sign-in.
+            log->warn("BotSession [{}]: a session the bot does not hold is refused, no action "
+                      "is executed under it: {}", agent_, reason);
+        else
+            log->error("BotSession [{}]: session {} of {} is refused, no action is executed "
+                       "under it: {}", agent_, (it - sessions_.begin()) + 1, sessions_.size(),
+                       reason);
+    } catch (...) {}
+}
+
+void BotSession::on_accepted(const std::string& session)
+{
+    const auto it = std::find(refused_.begin(), refused_.end(), session);
+    if (it == refused_.end())
+        return;
+
+    refused_.erase(it);
+
+    if (Logger* log = EventLoop::diagnostics()) {
+        const auto at = std::find(sessions_.begin(), sessions_.end(), session);
+        try {
+            if (at != sessions_.end())
+                log->notice("BotSession [{}]: session {} of {} is accepted again", agent_,
+                            (at - sessions_.begin()) + 1, sessions_.size());
+        } catch (...) {}
+    }
 }
 
 // ─── sign_out ────────────────────────────────────────────────────────────────
@@ -372,6 +520,7 @@ void BotSession::sign_out()
     // The login session *is* closed, in refresh_if_needed, by the client that
     // opened it and may close it.
     sessions_.clear();
+    refused_.clear();
     expiry_ = {};
 }
 
