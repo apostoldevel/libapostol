@@ -356,6 +356,21 @@ public:
     /// it holds more than min connections (PgPool::set_idle_timeout()).
     std::chrono::steady_clock::time_point idle_since() const { return idle_since_; }
 
+    /// The statement in flight is the pool's own probe, not use: the return to
+    /// Ready it ends in leaves idle_since() as it was. Cleared by that return
+    /// and by a connect or reset.
+    void keep_idle_since() { keep_idle_since_ = true; }
+
+    /// When a statement last went out on this session: the server counts its
+    /// idle time from there. Zero — none since it connected or was reset.
+    std::chrono::steady_clock::time_point sent_at() const { return sent_at_; }
+
+    /// idle_session_timeout has been asked of this session
+    /// (PgPool::set_session_timeout()). Cleared by a connect or reset — a new
+    /// server session starts without it.
+    bool session_armed() const        { return session_armed_; }
+    void set_session_armed(bool armed) { session_armed_ = armed; }
+
     /// When this connection's lifetime is up (PgPool::set_lifetime()): stamped
     /// by the pool each time a connect or reset completes; max() — never.
     std::chrono::steady_clock::time_point retire_at() const { return retire_at_; }
@@ -411,6 +426,13 @@ private:
     void start_handshake_clock();
     /// Start it again, for a poll that started or finished a TCP connect.
     void after_poll(bool was_tcp_connect);
+    /// A connect or reset begins a server session that has heard nothing yet.
+    void new_session()
+    {
+        sent_at_         = {};
+        keep_idle_since_ = false;
+        session_armed_   = false;
+    }
 
     std::unique_ptr<PGconn, decltype(&PQfinish)> conn_;
     std::chrono::seconds                  handshake_limit_{0};
@@ -420,6 +442,9 @@ private:
     std::chrono::steady_clock::time_point heard_{};
     std::uint64_t                         round_{0};
     std::chrono::steady_clock::time_point idle_since_{};
+    std::chrono::steady_clock::time_point sent_at_{};
+    bool                                  keep_idle_since_{false};
+    bool                                  session_armed_{false};
     std::chrono::steady_clock::time_point retire_at_{std::chrono::steady_clock::time_point::max()};
     std::uint64_t                         cancel_pending_{0};
     std::string      conninfo_;
@@ -583,6 +608,42 @@ public:
     /// connection string's keepalives_* and tcp_user_timeout.
     void set_stall_timeout(std::chrono::seconds limit) { stall_timeout_ = limit; }
     std::chrono::seconds stall_timeout() const { return stall_timeout_; }
+
+    /// idle_session_timeout asked of every session of the pool — each pool
+    /// connection and the LISTEN connection — so that the server ends the
+    /// session of a client that has gone without closing its socket (a host
+    /// lost, a network cut). Without it the session, and a pooler's client
+    /// slot in front of it, stays until TCP keepalive notices: two hours by
+    /// default, and a managed pooler may not let keepalive be set at all.
+    /// Zero — not asked (the default).
+    ///
+    /// Asked once per session, by a statement of its own as soon as the
+    /// session is up: on a pool connection before any query, on the LISTEN
+    /// connection behind its LISTENs. To keep a live session from being
+    /// ended, a session that has sent nothing for a quarter of the limit is
+    /// asked again (the same statement): every eighth of the limit a timer
+    /// looks for one — a pool connection that is Ready, outside a transaction
+    /// block, with nothing in flight (with two or more due, the one used last
+    /// waits for the next look, so that the pool is never Busy with probes
+    /// alone); the LISTEN connection when it is idle with nothing waiting for
+    /// it. Nobody waits for a probe: a shutdown drain does not count it, and
+    /// one lost with its connection is not sent again. A live client is therefore
+    /// silent at most about half the limit, and a vanished one has its
+    /// session ended within the limit after its last statement. Such a probe
+    /// is not use: a connection's idle time (set_idle_timeout()) runs on
+    /// through it.
+    ///
+    /// With set_reset() given "all", RESET ALL would take the setting back:
+    /// the statement is sent behind it with every query.
+    ///
+    /// PostgreSQL 14 and later; an older server is not asked. Meaningful only
+    /// where a session is the client's own — directly, or through a pooler in
+    /// session mode; under transaction pooling the setting lands on whatever
+    /// server connection the statement gets.
+    ///
+    /// Set before start().
+    void set_session_timeout(std::chrono::seconds limit);
+    std::chrono::seconds session_timeout() const { return session_timeout_; }
 
     /// How many queries may wait in the queue for a connection; 0 — no limit
     /// (the default). A query execute() would queue past it is refused: it
@@ -856,6 +917,19 @@ private:
     /// connection how many results at the head of the batch are the reset's.
     bool send_query(PgConnection& conn, const PgQuery& q);
 
+    /// reset_sql_ and reset_count_ from the names and, behind a RESET ALL, the
+    /// session timeout's statement.
+    void build_reset(const std::vector<std::string>& names);
+
+    /// Send the session timeout's statement on a Ready, idle `conn` as a query
+    /// of the pool's own (set_session_timeout()). False — not sent: the
+    /// connection is taken for lost and reset.
+    bool probe(PgConnection& conn);
+
+    /// The periodic look for sessions due a probe; arm_probe_timer() starts it.
+    void arm_probe_timer() noexcept;
+    void on_probe_timer();
+
     /// Take the reset's results off the head of a complete batch. A reset that
     /// failed stays: the query behind it did not run, and its caller learns why.
     static void strip_reset_results(PgConnection& conn, std::vector<PgResult>& results);
@@ -993,6 +1067,12 @@ private:
     std::vector<std::string> reset_names_;
     std::string              reset_sql_;     // "RESET a; RESET b; " — prefix of every query
     std::size_t              reset_count_{0}; // statements in reset_sql_
+
+    // set_session_timeout(): the limit and the statement that asks for it
+    // (empty — not asked).
+    std::chrono::seconds     session_timeout_{0};
+    std::string              session_sql_;
+    EventLoop::TimerId       probe_timer_{EventLoop::kInvalidTimer};
 
     std::vector<std::unique_ptr<PgConnection>> conns_;
     std::deque<std::unique_ptr<PgQuery>>       queue_;

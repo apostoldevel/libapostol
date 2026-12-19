@@ -122,6 +122,12 @@ struct AppSettings
     // from the server before its connection is dropped (PgPool::set_stall_timeout);
     // 0 = never.
     int         pg_stall_timeout{0};
+    // postgres.session_timeout — idle_session_timeout asked of every pool
+    // session, kept alive by a probe every quarter of it, so that the server
+    // ends the sessions of a client that vanished without closing them
+    // (PgPool::set_session_timeout); 0 = not asked. 60 — the leader lock's own
+    // server-side bound at process.leader_interval 5.
+    int         pg_session_timeout{60};
     // postgres.reset — custom session settings ("prefix.name") reset before
     // every pool query (PgPool::set_reset); "all" — RESET ALL; [] — none.
     std::vector<std::string> pg_reset{"current.area"};

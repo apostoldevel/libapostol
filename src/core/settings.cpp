@@ -160,6 +160,7 @@ void AppSettings::populate(const Config& cfg)
     pg_pool_queue_limit = static_cast<int>(ranged("postgres.pool.queue_limit", pg_pool_queue_limit, kIntMin, kIntMax));
     pg_pool_queue_timeout = static_cast<int>(ranged("postgres.pool.queue_timeout", pg_pool_queue_timeout, kIntMin, kIntMax));
     pg_stall_timeout = static_cast<int>(ranged("postgres.stall_timeout", pg_stall_timeout, kIntMin, kIntMax));
+    pg_session_timeout = static_cast<int>(ranged("postgres.session_timeout", pg_session_timeout, kIntMin, kIntMax));
 
     // Session settings reset before every pool query (PgPool::set_reset).
     // Left out — the default; [] — none. A name that is not one refuses the
@@ -427,6 +428,9 @@ std::vector<ValidationError> AppSettings::validate() const
         err("process.stop_timeout",
             fmt::format("process.stop_timeout must be 1..3600 seconds, got {}", stop_timeout));
 
+    if (pg_session_timeout != 0 && (pg_session_timeout < 20 || pg_session_timeout > 86400))
+        err("postgres.session_timeout",
+            fmt::format("postgres.session_timeout must be 0 (off) or 20..86400 seconds, got {}", pg_session_timeout));
     if (pg_stall_timeout < 0)
         err("postgres.stall_timeout",
             fmt::format("postgres.stall_timeout must be 0 (off) or a number of seconds, got {}", pg_stall_timeout));

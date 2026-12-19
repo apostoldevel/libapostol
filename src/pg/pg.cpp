@@ -311,6 +311,7 @@ bool PgConnection::connect_start()
 
     last_fd_ = PQsocket(raw);  // remembered for the log; fd() asks libpq itself
     resetting_ = false;
+    new_session();
     start_handshake_clock();
     return true;
 }
@@ -427,6 +428,7 @@ bool PgConnection::reset_start()
     state_ = PgConnState::Connecting;
     resetting_ = true;
     last_fd_ = PQsocket(conn_.get());
+    new_session();
     start_handshake_clock();
     return true;
 }
@@ -520,6 +522,7 @@ bool PgConnection::send_query(const std::string& sql)
     needs_flush_ = (flush_ret == 1);  // 1 = more data to send, need EPOLLOUT
     state_ = PgConnState::Busy;
     heard_ = std::chrono::steady_clock::now();  // the silence counts from here
+    sent_at_ = heard_;
     return true;
 }
 
@@ -538,8 +541,10 @@ std::vector<PgResult> PgConnection::collect_results()
             // NULL → all results for this query are done, connection is idle.
             // Only transition to Ready here — PQsendQuery requires PQgetResult
             // to have returned NULL before a new query can be sent.
-            state_      = PgConnState::Ready;
-            idle_since_ = std::chrono::steady_clock::now();
+            state_ = PgConnState::Ready;
+            if (!keep_idle_since_)
+                idle_since_ = std::chrono::steady_clock::now();
+            keep_idle_since_ = false;
             break;
         }
         pending_results_.emplace_back(r);
@@ -732,15 +737,22 @@ bool PgPool::valid_reset_name(std::string_view name)
 
 void PgPool::set_reset(const std::vector<std::string>& names)
 {
+    build_reset(names);
+}
+
+void PgPool::build_reset(const std::vector<std::string>& names)
+{
     // Spliced into SQL: only a name that cannot carry anything else, each part
     // quoted so that a keyword ("user", "all") is a name. Parameter names are
     // matched without regard to case, quoted or not.
     std::string sql;
+    bool all = false;
     for (const auto& n : names) {
         if (!valid_reset_name(n))
             throw std::invalid_argument(fmt::format("not a custom configuration parameter name: '{}'", n));
         if (is_reset_all(n)) {
             sql += "RESET ALL; ";
+            all = true;
             continue;
         }
         std::string quoted;
@@ -755,9 +767,32 @@ void PgPool::set_reset(const std::vector<std::string>& names)
         }
         sql += fmt::format("RESET {}; ", quoted);
     }
+    std::size_t count = names.size();
+    // RESET ALL takes idle_session_timeout back to the server's default: asked
+    // again behind it, in the same round trip. A query that fails rolls both
+    // back, to the session as it was — asked.
+    if (all && !session_sql_.empty()) {
+        sql += session_sql_ + "; ";
+        ++count;
+    }
     reset_names_ = names;
     reset_sql_   = std::move(sql);
-    reset_count_ = names.size();
+    reset_count_ = count;
+}
+
+void PgPool::set_session_timeout(std::chrono::seconds limit)
+{
+    session_timeout_ = limit.count() > 0 ? limit : std::chrono::seconds(0);
+    // set_config(), not SET: a statement that names a parameter the server
+    // does not know (idle_session_timeout is PostgreSQL 14+) fails, and the
+    // WHERE keeps an older server from being asked at all. Session-wide
+    // (is_local false). One result, with or without its row.
+    session_sql_ = session_timeout_.count() > 0
+        ? fmt::format("SELECT set_config('idle_session_timeout', '{}s', false) "
+                      "WHERE current_setting('server_version_num')::int >= 140000",
+                      session_timeout_.count())
+        : std::string();
+    build_reset(reset_names_);
 }
 
 bool PgPool::send_query(PgConnection& conn, const PgQuery& q)
@@ -823,6 +858,10 @@ PgPool::~PgPool()
         loop_.cancel_timer(queue_timer_);
         queue_timer_ = EventLoop::kInvalidTimer;
     }
+    if (probe_timer_ != EventLoop::kInvalidTimer) {
+        loop_.cancel_timer(probe_timer_);
+        probe_timer_ = EventLoop::kInvalidTimer;
+    }
     cancel_listener_answer();
 
 #ifdef LIBPQ_HAS_ASYNC_CANCEL
@@ -854,6 +893,7 @@ PgPool::~PgPool()
 
 void PgPool::start()
 {
+    arm_probe_timer();
     if (lazy_ && !used_)
         return;
     for (std::size_t i = 0; i < min_conns_; ++i)
@@ -995,6 +1035,12 @@ void PgPool::on_io(PgConnection& conn, uint32_t events)
                     if (finish_retirement() && self)
                         break;
                 }
+                // The session is asked for its timeout before it carries
+                // anything else: a client that vanishes right after its first
+                // query leaves a session the server ends all the same. The
+                // queue goes out once the answer is in (the Busy path).
+                if (!session_sql_.empty() && !conn.session_armed() && !detached_ && !probe(conn))
+                    break;
                 dispatch_queue(conn);
             } else if (ps == PGRES_POLLING_FAILED) {
                 if (pg_logger_)
@@ -2938,6 +2984,123 @@ void PgPool::detach() noexcept
     mute_listeners();
 }
 
+bool PgPool::probe(PgConnection& conn)
+{
+    // A query of the pool's own, in inflight_ like any other: its answer
+    // takes the Busy path of on_io(), which then dispatches the queue; a
+    // connection lost under it is logged by the path that finds it.
+    auto q = std::make_unique<PgQuery>(session_sql_, /*quiet=*/true);
+    // Nobody waits for it: canceled — its answer, or its loss, is dropped
+    // without a call and never sent again (fail_inflight_query()); detached —
+    // a shutdown drain does not wait for it (outstanding()).
+    q->mark_canceled();
+    q->mark_detached();
+    PgQuery* raw_q = q.get();
+    inflight_.push_back(std::move(q));
+    conn.set_current_query(raw_q);
+    conn.set_reset_results(0);
+    conn.keep_idle_since();
+
+    const bool sent = conn.send_query(session_sql_);
+    std::string refused;
+    if (sent) {
+        conn.set_session_armed(true);
+        arm_stall_watch();
+        if (!conn.needs_flush())
+            return true;
+        try {
+            if (loop_.modify_io(conn.fd(), EPOLLIN | EPOLLOUT))
+                return true;
+        } catch (const std::exception& e) {
+            refused = e.what();
+        } catch (...) {
+            refused = "unknown exception";
+        }
+    }
+
+    // As dispatch_queue() does with a query it could not send — but nobody
+    // waits for this one: it is dropped, not re-queued.
+    conn.set_current_query(nullptr);
+    inflight_.pop_back();
+    conn.set_state(PgConnState::Error);
+    if (pg_logger_)
+        pg_logger_->error("{} Session timeout statement not sent{}{}, reconnecting",
+                          conn_tag(conn), refused.empty() ? "" : ": ", refused);
+    try_reconnect(conn);
+    return false;
+}
+
+void PgPool::arm_probe_timer() noexcept
+{
+    if (session_timeout_.count() <= 0 || probe_timer_ != EventLoop::kInvalidTimer)
+        return;
+
+    // An eighth of the limit: a session is due once it has been silent a
+    // quarter of it, and one left for the next tick (on_probe_timer()) waits
+    // one more period — a live client is silent at most about half the limit.
+    const auto period = std::max(std::chrono::milliseconds(500),
+        std::chrono::duration_cast<std::chrono::milliseconds>(session_timeout_) / 8);
+    try {
+        probe_timer_ = loop_.add_timer(period, [this] { on_probe_timer(); });
+    } catch (const std::exception& e) {
+        if (pg_logger_) {
+            try {
+                pg_logger_->error("PgPool: session probe timer not armed: {}", e.what());
+            } catch (...) {}
+        }
+    } catch (...) {
+        if (pg_logger_) {
+            try {
+                pg_logger_->error("PgPool: session probe timer not armed: unknown exception");
+            } catch (...) {}
+        }
+    }
+}
+
+void PgPool::on_probe_timer()
+{
+    // Shutting down: what is left to run is on_stop()'s, and a probe would
+    // only hold the drain.
+    if (detached_ || session_sql_.empty())
+        return;
+
+    const auto now   = std::chrono::steady_clock::now();
+    const auto quiet = std::max(std::chrono::seconds(1), session_timeout_ / 4);
+
+    upkeep(pg_logger_, "session probe", [&] {
+        // Collected first: probe() may reset a connection, never removes one,
+        // but the loop below must not depend on that.
+        std::vector<PgConnection*> due;
+        for (const auto& c : conns_)
+            if (c->state() == PgConnState::Ready && !c->current_query() && !c->cancel_pending()
+                && c->idle_outside_transaction()
+                && (!c->session_armed() || now - c->sent_at() >= quiet))
+                due.push_back(c.get());
+        // Not the whole pool Busy at once: with two or more due, the one that
+        // spoke last waits for the next tick and stays ready for a query.
+        if (due.size() > 1) {
+            auto last = std::max_element(due.begin(), due.end(),
+                [](const PgConnection* a, const PgConnection* b) { return a->sent_at() < b->sent_at(); });
+            due.erase(last);
+        }
+        for (PgConnection* c : due)
+            if (c->state() == PgConnState::Ready && !c->current_query())
+                probe(*c);
+    });
+
+    upkeep(pg_logger_, "listener session probe", [&] {
+        if (listener_ && listener_->state() == PgConnState::Ready && !listener_query_
+            && listener_queue_.empty() && pending_listens_.empty()
+            && now - listener_->sent_at() >= quiet)
+        {
+            auto q = std::make_unique<PgQuery>(session_sql_, /*quiet=*/true);
+            q->mark_detached();   // nobody waits for it
+            listener_queue_.push_back(ListenerQuery{std::move(q), {}});
+            listener_send_next();
+        }
+    });
+}
+
 std::size_t PgPool::healthy_count() const
 {
     // A Busy connection past the stall limit is still counted: drop_stalled()
@@ -3119,6 +3282,9 @@ void PgPool::heartbeat()
         expire_queued(std::chrono::steady_clock::now());
         arm_queue_watch();
     });
+
+    // The probe timer the loop refused (arm_probe_timer) gets another chance.
+    arm_probe_timer();
 
     // Ensure min_conns
     upkeep(pg_logger_, "heartbeat: minimum connections", [this] { ensure_min_connections(); });
@@ -3821,6 +3987,19 @@ void PgPool::on_listener_io(uint32_t events)
                     auto q = std::make_unique<PgQuery>(
                         "SET application_name = " + pq_quote_literal(listener_name_), true);
                     listener_queue_.push_front(ListenerQuery{std::move(q), {}});
+                }
+                // And asks for its session timeout (set_session_timeout()) —
+                // the listener is a session of the pool's like any other.
+                // Behind its LISTENs, as the name. A copy left from a
+                // listener lost before it went out is dropped first.
+                if (!session_sql_.empty()) {
+                    std::erase_if(listener_queue_, [this](const ListenerQuery& x) {
+                        return x.query->sql() == session_sql_ && x.query->detached();
+                    });
+                    auto q = std::make_unique<PgQuery>(session_sql_, true);
+                    q->mark_detached();   // nobody waits for it
+                    listener_queue_.push_front(ListenerQuery{std::move(q), {}});
+                    listener_->set_session_armed(true);
                 }
                 // ships below, at the end of this handler (listener_send_next)
             } else if (ps == PGRES_POLLING_FAILED) {
