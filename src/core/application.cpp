@@ -1331,6 +1331,25 @@ void Application::stop_work(EventLoop& loop,
     drain_db(loop);
 }
 
+namespace
+{
+
+// Runs its function when the scope is left, by a return or by an exception.
+template <class F>
+class AtExit
+{
+public:
+    explicit AtExit(F f) : f_(std::move(f)) {}
+    ~AtExit() { f_(); }
+    AtExit(const AtExit&)            = delete;
+    AtExit& operator=(const AtExit&) = delete;
+
+private:
+    F f_;
+};
+
+} // namespace
+
 EventLoop::SignalCallback Application::stop_signal(EventLoop& loop)
 {
     // The first SIGTERM or SIGQUIT stops the loop, and the process runs it again
@@ -1370,6 +1389,10 @@ void Application::single_run()
     set_limit_nofile(cfg_limit_nofile());
 
     EventLoop loop;
+    // However the function is left, an exception included, the modules and the
+    // pools go before the loop: both are idempotent, the normal exit below has
+    // already done it.
+    AtExit release_loop_users([this] { module_manager_.clear(); stop_db(); });
     worker_loop_ = &loop;
     attach_ipc(loop, ProcessRole::single, "single");
 
@@ -1423,12 +1446,13 @@ void Application::single_run()
     catch (const std::exception& e)
     {
         logger_->error("{} startup failed: {}", name_, e.what());
-        // Same order as the normal exit below: the pool goes while the loop is
-        // alive and before ~Application. Left to ~Application it logged
+        // Same order as the normal exit below: the modules, then the pool, go
+        // while the loop is alive and before ~Application. Left to ~Application it logged
         // "Disconnected" into pg_logger_, already destroyed by then, and the
         // process sat on the dead logger's mutex with every signal blocked
         // for signalfd — only kill -9 ended it.
         detach_ipc();
+        module_manager_.clear();   // before the pools — see the normal exit below
         stop_db();
         exit_code_ = 1;
         return;
@@ -1447,6 +1471,7 @@ void Application::single_run()
         stop_http_server(loop);
         stop_modules(loop);
         detach_ipc();
+        module_manager_.clear();   // before the pools — see the normal exit below
         stop_db();
         exit_code_ = 1;
         return;
@@ -1471,6 +1496,11 @@ void Application::single_run()
     stop_http_server(loop);
     stop_modules(loop);
     detach_ipc();
+    // The modules go while the loop and the pools are alive: a module's
+    // destructor, and those of the clients it owns, may cancel a timer, take a
+    // descriptor off the loop or call into a pool. Left to ~Application, they
+    // ran after this function's loop was gone and after stop_db().
+    module_manager_.clear();
     stop_db();
     logger_->notice("{} single process exiting (pid={})", name_, ::getpid());
 }
@@ -1491,6 +1521,10 @@ void Application::worker_run()
     set_limit_nofile(cfg_limit_nofile());
 
     EventLoop loop;
+    // However the function is left, an exception included, the modules and the
+    // pools go before the loop: both are idempotent, the normal exit below has
+    // already done it.
+    AtExit release_loop_users([this] { module_manager_.clear(); stop_db(); });
     worker_loop_ = &loop;
     // Before the modules start: they register their handlers in on_start.
     attach_ipc(loop, ProcessRole::worker, "worker");
@@ -1518,6 +1552,7 @@ void Application::worker_run()
     {
         logger_->error("{} worker startup failed: {}", name_, e.what());
         detach_ipc();
+        module_manager_.clear();   // before the pools and the loop — see single_run
         stop_db();   // while the loop is alive, before ~Application — see single_run
         exit_code_ = 1;
         return;
@@ -1535,6 +1570,7 @@ void Application::worker_run()
         stop_http_server(loop);
         stop_modules(loop);
         detach_ipc();
+        module_manager_.clear();   // before the pools and the loop — see single_run
         stop_db();
         exit_code_ = 1;
         return;
@@ -1554,6 +1590,7 @@ void Application::worker_run()
     stop_http_server(loop);
     stop_modules(loop);
     detach_ipc();
+    module_manager_.clear();   // before the pools and the loop — see single_run
     stop_db();
     logger_->notice("{} worker process exiting (pid={})", name_, ::getpid());
 }
@@ -1571,6 +1608,10 @@ void Application::helper_run()
     set_limit_nofile(cfg_limit_nofile());
 
     EventLoop loop;
+    // However the function is left, an exception included, the modules and the
+    // pools go before the loop: both are idempotent, the normal exit below has
+    // already done it.
+    AtExit release_loop_users([this] { module_manager_.clear(); stop_db(); });
     attach_ipc(loop, ProcessRole::helper, "helper");
 
     loop.add_signal(SIGTERM, stop_signal(loop));
@@ -1680,6 +1721,7 @@ void Application::helper_run()
     if (!up && !started)
     {
         detach_ipc();
+        module_manager_.clear();   // before the pools and the loop — see single_run
         stop_db();   // while the loop is alive, before ~Application — see single_run
         return;
     }
@@ -1701,6 +1743,7 @@ void Application::helper_run()
     if (started)
         stop_modules(loop);
     detach_ipc();
+    module_manager_.clear();   // before the pools and the loop — see single_run
     stop_db();
 #ifdef WITH_POSTGRESQL
     // Last: the lock goes with its connection, and a standby elsewhere starts

@@ -87,6 +87,16 @@ void ModuleManager::on_stop()
     stopped_ = true;
 }
 
+void ModuleManager::clear() noexcept
+{
+    stopped_ = true;
+    // Back to front, one at a time: a module registered later may use one
+    // registered before it, and every module still listed is whole while
+    // another one is being destroyed.
+    while (!modules_.empty())
+        modules_.pop_back();
+}
+
 std::string ModuleManager::module_names() const
 {
     std::string result;

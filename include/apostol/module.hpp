@@ -123,6 +123,16 @@ public:
     /// logs in anew and leaves behind exactly the session the drain exists to close.
     void on_stop();
 
+    /// Destroy every module, the last registered first, and latch as on_stop().
+    /// The process calls it at its end — after the modules have stopped, or when
+    /// the start failed — while the event loop and the database pools still
+    /// exist: a module's destructor, and those of the clients it owns, may still
+    /// cancel a timer, take a descriptor off the loop or tell a pool that a
+    /// channel is no longer listened to. The loop is not run after it: what the
+    /// process still holds of a module (a WebSocket handler, a metrics source)
+    /// would call into a destroyed object.
+    void clear() noexcept;
+
     /// True once the stop has begun — stopping(), quiesce() or on_stop() has
     /// run. Modules read it as "the process is stopping, start nothing new"
     /// (an answer arriving now must not send a request out), and it has to say
