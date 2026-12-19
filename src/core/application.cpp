@@ -1608,6 +1608,12 @@ void Application::helper_run()
     set_limit_nofile(cfg_limit_nofile());
 
     EventLoop loop;
+#ifdef WITH_POSTGRESQL
+    // Declared before the guard below: on an exception the guard runs first
+    // and the lock goes after it, as on the normal exit.
+    bool stopping = false;
+    std::unique_ptr<PgLeaderLock> lock;
+#endif
     // However the function is left, an exception included, the modules and the
     // pools go before the loop: both are idempotent, the normal exit below has
     // already done it.
@@ -1698,8 +1704,6 @@ void Application::helper_run()
     };
 
 #ifdef WITH_POSTGRESQL
-    bool stopping = false;
-    std::unique_ptr<PgLeaderLock> lock;
     try
     {
         lock = run_as_leader(loop, "helper", settings_.leader, stopping,

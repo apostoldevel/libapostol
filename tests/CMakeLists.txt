@@ -343,13 +343,16 @@ endforeach()
 
 # module_teardown_test — the modules of a single process, a worker, the helper
 # and a custom process are destroyed while their event loop is alive, also
-# when the start fails or on_stop throws; one case per test.
+# when the start fails or on_stop throws; the helper's under "process.leader"
+# also before its lock is released (a scripted server grants it); one case
+# per test.
 add_executable(module_teardown_test module_teardown_test.cpp)
 target_link_libraries(module_teardown_test PRIVATE apostol)
 target_compile_options(module_teardown_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 set(module_teardown_cases single master start_fails stop_throws)
 if(WITH_POSTGRESQL)
-    list(APPEND module_teardown_cases custom custom_start_fails custom_stop_throws)
+    list(APPEND module_teardown_cases custom custom_start_fails custom_stop_throws
+                                      helper_leader helper_leader_stop_throws)
 endif()
 foreach(case ${module_teardown_cases})
     add_test(NAME module_teardown_${case}

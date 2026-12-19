@@ -26,9 +26,18 @@
 //   custom_stop_throws  a process module that throws in on_stop, SIGTERM: the
 //           exception leaves the custom process, and the module is still
 //           destroyed with the loop alive.
+//   helper_leader  a master with one worker and the helper under
+//           "process.leader", SIGTERM: the helper takes the role's lock and
+//           starts its module; the module is destroyed with its loop alive
+//           and while the lock's connection is still open.
+//   helper_leader_stop_throws  the same, the second helper module throws in
+//           on_stop: the exception leaves the helper, and the lock's
+//           connection is still open when its module is destroyed.
 //
 // The custom cases need WITH_POSTGRESQL (custom processes do), not a server:
-// no connection is configured.
+// no connection is configured. The leader cases need it too; the lock talks
+// to a scripted server, a child of this process speaking just enough of the
+// protocol to grant it.
 //
 // Usage: module_teardown_test <case> <dir>
 // Exit: 0 pass, 1 fail, 2 usage.
@@ -52,6 +61,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -134,6 +144,39 @@ bool registered_with_epoll(int fd)
     return false;
 }
 
+// A leader case: the helper runs under "process.leader", its lock connected
+// to the scripted server on g_pg_port.
+bool g_leader  = false;
+int  g_pg_port = 0;
+
+// True when this process holds an established TCP connection to
+// 127.0.0.1:port — the leader lock's, in the helper: no pool is started there.
+bool connected_to(int port)
+{
+    std::vector<std::string> inodes;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator("/proc/self/fd", ec)) {
+        std::error_code lec;
+        const auto target = fs::read_symlink(e.path(), lec).string();
+        if (!lec && target.rfind("socket:[", 0) == 0)
+            inodes.push_back(target.substr(8, target.size() - 9));
+    }
+    // "sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode"
+    const std::string remote = fmt::format("0100007F:{:04X}", port);
+    std::ifstream tcp("/proc/self/net/tcp");
+    std::string line;
+    std::getline(tcp, line);   // the header
+    while (std::getline(tcp, line)) {
+        std::istringstream in(line);
+        std::string sl, local, rem, st, queues, timer, retr, uid, timeout, inode;
+        in >> sl >> local >> rem >> st >> queues >> timer >> retr >> uid >> timeout >> inode;
+        if (rem == remote && st == "01"
+            && std::find(inodes.begin(), inodes.end(), inode) != inodes.end())
+            return true;
+    }
+    return false;
+}
+
 // A module holding a descriptor in the loop of its process, as a client of
 // the loop (an HTTP client, a timer) does.
 class LoopProbe final : public Module
@@ -157,6 +200,8 @@ public:
         {
             std::ofstream f(marks_file(), std::ios::app);
             f << role_ << ' ' << (registered_with_epoll(fd_) ? "alive" : "gone") << '\n';
+            if (g_leader && role_ == "helper")
+                f << "helper lock " << (connected_to(g_pg_port) ? "held" : "not connected") << '\n';
         }
         loop_.remove_io(fd_);
         ::close(fd_);
@@ -257,7 +302,7 @@ protected:
     {
         module_manager().add_module(
             std::make_unique<LoopProbe>(loop, role() == ProcessRole::single ? "single" : "worker"));
-        if (g_fault != Fault::none && !custom_case())
+        if (g_fault != Fault::none && !custom_case() && !g_leader)
             module_manager().add_module(std::make_unique<Faulty>());
         start_http_server(loop);
     }
@@ -265,6 +310,8 @@ protected:
     void on_helper_start(EventLoop& loop) override
     {
         module_manager().add_module(std::make_unique<LoopProbe>(loop, "helper"));
+        if (g_leader && g_fault != Fault::none)
+            module_manager().add_module(std::make_unique<Faulty>());
     }
 
 #ifdef WITH_POSTGRESQL
@@ -331,15 +378,15 @@ int free_port()
     return port;
 }
 
-void config(const std::string& process)
+void config(const std::string& process, const std::string& extra = {})
 {
     write_file(conf_file(), fmt::format(R"({{
   "workers": 1,
   "process": {{ {} }},
-  "server": {{ "listen": "127.0.0.1", "port": {} }},
+  "server": {{ "listen": "127.0.0.1", "port": {} }},{}
   "log": {{ "level": "notice", "file": "logs/error.log" }}
 }}
-)", process, free_port()));
+)", process, free_port(), extra));
 }
 
 bool marked(const std::string& what)
@@ -445,6 +492,153 @@ void case_custom_stop_throws()
           "the exception of on_stop leaves the custom process");
     expect_marks({"custom"});
 }
+
+// ── The scripted server of the leader cases ─────────────────────────────────
+
+bool read_n(int fd, void* buf, std::size_t n)
+{
+    auto* p = static_cast<char*>(buf);
+    while (n > 0) {
+        const ssize_t r = ::read(fd, p, n);
+        if (r <= 0)
+            return false;
+        p += r;
+        n -= static_cast<std::size_t>(r);
+    }
+    return true;
+}
+
+void write_all(int fd, const std::string& s)
+{
+    std::size_t off = 0;
+    while (off < s.size()) {
+        const ssize_t w = ::write(fd, s.data() + off, s.size() - off);
+        if (w <= 0)
+            return;
+        off += static_cast<std::size_t>(w);
+    }
+}
+
+std::string be32(uint32_t v) { v = htonl(v); return std::string(reinterpret_cast<const char*>(&v), 4); }
+std::string be16(uint16_t v) { v = htons(v); return std::string(reinterpret_cast<const char*>(&v), 2); }
+
+std::string message(char type, const std::string& body)
+{
+    return std::string(1, type) + be32(static_cast<uint32_t>(body.size() + 4)) + body;
+}
+
+// One row of text columns ("\x01" stands for a null), then ready.
+std::string row(const std::vector<std::string>& cols)
+{
+    std::string desc = be16(static_cast<uint16_t>(cols.size()));
+    std::string data = be16(static_cast<uint16_t>(cols.size()));
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+        desc += "c" + std::to_string(i) + '\0' + be32(0) + be16(0) + be32(25) + be16(0xFFFF)
+              + be32(0xFFFFFFFF) + be16(0);
+        data += cols[i] == "\x01" ? be32(0xFFFFFFFF) : be32(static_cast<uint32_t>(cols[i].size())) + cols[i];
+    }
+    return message('T', desc) + message('D', data) + message('C', std::string("SELECT 1") + '\0')
+         + message('Z', "I");
+}
+
+// One connection: the lock is granted, and found held on every probe. Only
+// simple queries are answered — the lock sends nothing else; any other
+// message ends the session, so a change there fails loudly.
+[[noreturn]] void pg_session(int fd)
+{
+    uint32_t len = 0;
+    if (!read_n(fd, &len, 4))
+        _exit(3);
+    std::string startup(ntohl(len) - 4, '\0');
+    if (!read_n(fd, startup.data(), startup.size()))
+        _exit(3);
+    write_all(fd, message('R', be32(0)) + message('Z', "I"));
+    for (;;) {
+        char type = 0;
+        if (!read_n(fd, &type, 1) || !read_n(fd, &len, 4))
+            _exit(0);
+        std::string body(ntohl(len) - 4, '\0');
+        if (!read_n(fd, body.data(), body.size()) || type == 'X')
+            _exit(0);
+        if (type != 'Q')
+            _exit(4);
+        if (body.find("pg_try_advisory_lock") != std::string::npos)
+            write_all(fd, row({"t", "\x01", "4242"}));
+        else if (body.find("EXISTS") != std::string::npos)
+            write_all(fd, row({"t", "4242"}));
+        else
+            write_all(fd, message('C', std::string("SELECT 0") + '\0') + message('Z', "I"));
+    }
+}
+
+pid_t start_pg_server()
+{
+    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family      = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t alen    = sizeof a;
+    if (lfd < 0 || ::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || ::listen(lfd, 8) != 0
+        || ::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &alen) != 0) {
+        if (lfd >= 0)
+            ::close(lfd);
+        return -1;
+    }
+    g_pg_port = ntohs(a.sin_port);
+    std::fflush(stdout);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::signal(SIGCHLD, SIG_IGN);   // the sessions are reaped by the kernel
+        for (;;) {
+            const int fd = ::accept(lfd, nullptr, nullptr);
+            if (fd < 0)
+                _exit(2);
+            if (::fork() == 0) {
+                ::close(lfd);
+                pg_session(fd);
+            }
+            ::close(fd);
+        }
+    }
+    ::close(lfd);
+    return pid;
+}
+
+void leader_case(bool stop_throws)
+{
+    g_leader = true;
+    if (stop_throws)
+        g_fault = Fault::stop;
+    const pid_t server = start_pg_server();
+    check(server > 0, "the scripted server starts");
+    if (server <= 0)
+        return;
+    config(R"("master": true, "helper": true, "leader": true, "leader_interval": 1, "user": "")",
+           fmt::format(R"(
+  "postgres": {{ "helper": {{ "conninfo": "host=127.0.0.1 port={} user=t dbname=t sslmode=disable gssencmode=disable connect_timeout=10" }} }},)",
+                       g_pg_port));
+    const pid_t master = start_app();
+    check(wait_for([] { return marked("worker started") && marked("helper started"); }, 10s),
+          "the worker starts, and the helper once it holds the lock");
+    ::kill(master, SIGTERM);
+    const int rc = wait_exit(master, 20s);
+    ::kill(server, SIGTERM);
+    ::waitpid(server, nullptr, 0);
+    if (stop_throws) {
+        check(rc >= 0, "SIGTERM: the master exits");
+        check(read_file(error_log()).find("on_stop refused by the test") != std::string::npos,
+              "the exception of on_stop leaves the helper");
+    } else {
+        check(rc == 0, "SIGTERM: the master exits 0");
+    }
+    expect_marks({"worker", "helper"});
+    check(marked("helper lock held"),
+          "the helper's module is destroyed while the leader lock's connection is open (marks: "
+          + read_file(marks_file()).substr(0, 200) + ")");
+}
+
+void case_helper_leader()             { leader_case(false); }
+void case_helper_leader_stop_throws() { leader_case(true); }
 #endif
 
 bool custom_case() { return g_custom; }
@@ -454,7 +648,7 @@ bool custom_case() { return g_custom; }
 int main(int argc, char* argv[])
 {
     if (argc != 3) {
-        std::fprintf(stderr, "usage: module_teardown_test <single|master|start_fails|stop_throws|custom|custom_start_fails|custom_stop_throws> <dir>\n");
+        std::fprintf(stderr, "usage: module_teardown_test <single|master|start_fails|stop_throws|custom|custom_start_fails|custom_stop_throws|helper_leader|helper_leader_stop_throws> <dir>\n");
         return 2;
     }
     const std::string which = argv[1];
@@ -478,6 +672,10 @@ int main(int argc, char* argv[])
         case_custom_start_fails();
     else if (which == "custom_stop_throws")
         case_custom_stop_throws();
+    else if (which == "helper_leader")
+        case_helper_leader();
+    else if (which == "helper_leader_stop_throws")
+        case_helper_leader_stop_throws();
 #endif
     else {
         std::fprintf(stderr, "unknown case: %s\n", which.c_str());
