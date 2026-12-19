@@ -79,6 +79,21 @@ CurlClient::CurlClient(EventLoop& loop) : loop_(loop)
 
 CurlClient::~CurlClient()
 {
+    // Detach libcurl from the loop first. curl_multi_cleanup() shuts down the
+    // connections left in the pool — a TLS one sends close_notify and asks to
+    // wait on its socket — and reports that socket and a timer through these
+    // callbacks. Whatever they registered would outlive the client, and when
+    // the loop's epoll descriptor is already closed add_io() throws, through
+    // libcurl's frames: the process ends in std::terminate. Without the
+    // callbacks libcurl closes those connections on its own. The loop object
+    // itself must still be alive: the timers and sockets below are taken off it.
+    if (multi_) {
+        curl_multi_setopt(multi_, CURLMOPT_SOCKETFUNCTION, static_cast<curl_socket_callback>(nullptr));
+        curl_multi_setopt(multi_, CURLMOPT_SOCKETDATA, static_cast<void*>(nullptr));
+        curl_multi_setopt(multi_, CURLMOPT_TIMERFUNCTION, static_cast<curl_multi_timer_callback>(nullptr));
+        curl_multi_setopt(multi_, CURLMOPT_TIMERDATA, static_cast<void*>(nullptr));
+    }
+
     if (timer_id_ != EventLoop::kInvalidTimer)
         loop_.cancel_timer(timer_id_);
     if (lost_timer_ != EventLoop::kInvalidTimer)
@@ -157,6 +172,8 @@ void CurlClient::perform(std::string_view url,
 
     // SSL + decompression
     curl_easy_setopt(xfer->easy, CURLOPT_SSL_VERIFYPEER, 1L);
+    if (!ca_file_.empty())
+        curl_easy_setopt(xfer->easy, CURLOPT_CAINFO, ca_file_.c_str());
     curl_easy_setopt(xfer->easy, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br");
     curl_easy_setopt(xfer->easy, CURLOPT_HTTP_CONTENT_DECODING, 1L);
 
@@ -269,21 +286,35 @@ void CurlClient::post(std::string_view url,
 
 // ─── curl_multi socket callback ─────────────────────────────────────────────
 
+// Called from libcurl's frames: nothing may escape — an exception through
+// them ends the process in std::terminate. A socket the loop refuses is
+// reported to curl as failed (that transfer fails, the others go on). Never
+// -1: libcurl marks the multi handle dead for it, and every later request of
+// this client would fail until the process restarts. When even the report
+// cannot be arranged, the socket is left unwatched — its transfer waits for
+// its timeout, the client stays usable.
 int CurlClient::socket_callback(CURL* /*easy*/, curl_socket_t s, int what,
                                  void* clientp, void* /*socketp*/)
 {
-    auto* self = static_cast<CurlClient*>(clientp);
+    try {
+        static_cast<CurlClient*>(clientp)->on_socket(s, what);
+    } catch (...) {
+    }
+    return 0;
+}
 
+void CurlClient::on_socket(curl_socket_t s, int what)
+{
     if (what == CURL_POLL_REMOVE) {
-        self->loop_.remove_io(static_cast<int>(s));
-        auto& fds = self->registered_fds_;
+        loop_.remove_io(static_cast<int>(s));
+        auto& fds = registered_fds_;
         fds.erase(std::remove(fds.begin(), fds.end(), s), fds.end());
         // curl let go of a socket reported lost below: its number is free, and
         // the next socket curl opens will likely get it — that one must be
         // registered, and must not get the error meant for this one.
-        auto& lost = self->lost_fds_;
+        auto& lost = lost_fds_;
         lost.erase(std::remove(lost.begin(), lost.end(), s), lost.end());
-        return 0;
+        return;
     }
 
     uint32_t events = 0;
@@ -291,77 +322,101 @@ int CurlClient::socket_callback(CURL* /*easy*/, curl_socket_t s, int what,
     if (what & CURL_POLL_OUT) events |= EPOLLOUT;
 
     // Check if fd is already registered
-    auto& fds = self->registered_fds_;
+    auto& fds = registered_fds_;
     bool already = std::find(fds.begin(), fds.end(), s) != fds.end();
 
     if (already) {
-        if (!self->loop_.modify_io(static_cast<int>(s), events)) {
+        bool watched = false;
+        try {
+            watched = loop_.modify_io(static_cast<int>(s), events);
+        } catch (...) {
+            loop_.remove_io(static_cast<int>(s));   // epoll refused: not watched either
+        }
+        if (!watched) {
             // Closed under curl: the loop has dropped the handler, and
             // curl, which waits on this socket, would wait for good unless the
             // transfer has a timeout. Forget the registration and tell curl
             // the socket failed — from a timer, not from inside this callback.
             fds.erase(std::remove(fds.begin(), fds.end(), s), fds.end());
-            self->lost_fds_.push_back(s);
-            if (self->lost_timer_ == EventLoop::kInvalidTimer)
-                self->lost_timer_ = self->loop_.add_timer(std::chrono::milliseconds(1),
-                    [self]() {
-                        self->lost_timer_ = EventLoop::kInvalidTimer;
-                        auto lost = std::move(self->lost_fds_);
-                        self->lost_fds_.clear();
-                        int still_running = 0;
-                        for (auto fd : lost)
-                            curl_multi_socket_action(self->multi_, fd, CURL_CSELECT_ERR, &still_running);
-                        self->check_multi_info();
-                    },
-                    /*repeat=*/false);
+            report_lost(s);
         }
-    } else if (std::find(self->lost_fds_.begin(), self->lost_fds_.end(), s) != self->lost_fds_.end()) {
+    } else if (std::find(lost_fds_.begin(), lost_fds_.end(), s) != lost_fds_.end()) {
         // Already reported as failed (above), the timer has not run yet: not
-        // registered again — add_io on a closed number would throw, and from
-        // here through libcurl's frames.
+        // registered again — add_io on a closed number would throw.
     } else {
-        fds.push_back(s);
-        self->loop_.add_io(static_cast<int>(s), events,
-            [self, s](uint32_t ev) {
-                int action = 0;
-                if (ev & EPOLLIN)  action |= CURL_CSELECT_IN;
-                if (ev & EPOLLOUT) action |= CURL_CSELECT_OUT;
+        try {
+            loop_.add_io(static_cast<int>(s), events,
+                [this, s](uint32_t ev) {
+                    int action = 0;
+                    if (ev & EPOLLIN)  action |= CURL_CSELECT_IN;
+                    if (ev & EPOLLOUT) action |= CURL_CSELECT_OUT;
 
-                int still_running = 0;
-                curl_multi_socket_action(self->multi_, s, action, &still_running);
-                self->check_multi_info();
+                    int still_running = 0;
+                    curl_multi_socket_action(multi_, s, action, &still_running);
+                    check_multi_info();
 
-                // Do NOT cancel the multi timer here from `still_running`. That count
-                // was read by curl_multi_socket_action ABOVE, before check_multi_info()
-                // ran the completion callbacks — and a completion callback may start a
-                // new request. An OAuth 2.0 login does exactly that: the token-exchange reply
-                // issues the userinfo fetch from inside its own on_done, on this same
-                // client. That new easy handle makes curl schedule a fresh kick-off
-                // timer via timer_callback, but `still_running` still reads 0 from
-                // before the handle existed. Cancelling on it killed the new transfer's
-                // only kick, and it hung until the gateway timed out — a 504 with no log
-                // line, because the userinfo callback (its first log_) was never reached.
-                // curl owns this timer: it calls timer_callback(-1) when no timer is
-                // wanted and a positive timeout when one is, so there is nothing to
-                // cancel by hand here. And removing the cancel is safe, not a leak: at
-                // worst a now-stale one-shot timer fires once, its socket_action finds
-                // no work and check_multi_info no messages — repeat=false, so no loop
-                // and nothing left armed. Do NOT restore the cancel "just in case": on
-                // the stale count it is exactly the hang this commit removes.
-                (void)still_running;
+                    // Do NOT cancel the multi timer here from `still_running`. That count
+                    // was read by curl_multi_socket_action ABOVE, before check_multi_info()
+                    // ran the completion callbacks — and a completion callback may start a
+                    // new request. An OAuth 2.0 login does exactly that: the token-exchange reply
+                    // issues the userinfo fetch from inside its own on_done, on this same
+                    // client. That new easy handle makes curl schedule a fresh kick-off
+                    // timer via timer_callback, but `still_running` still reads 0 from
+                    // before the handle existed. Cancelling on it killed the new transfer's
+                    // only kick, and it hung until the gateway timed out — a 504 with no log
+                    // line, because the userinfo callback (its first log_) was never reached.
+                    // curl owns this timer: it calls timer_callback(-1) when no timer is
+                    // wanted and a positive timeout when one is, so there is nothing to
+                    // cancel by hand here. And removing the cancel is safe, not a leak: at
+                    // worst a now-stale one-shot timer fires once, its socket_action finds
+                    // no work and check_multi_info no messages — repeat=false, so no loop
+                    // and nothing left armed. Do NOT restore the cancel "just in case": on
+                    // the stale count it is exactly the hang this commit removes.
+                    (void)still_running;
 
-                // Under APOSTOL_EPOLL_ET the fd was armed with EPOLLONESHOT
-                // and the kernel disabled further delivery. Rearm so libcurl
-                // receives subsequent IO events (it manages the mask itself
-                // via socket_callback → modify_io when direction changes).
-                // rearm_io is a silent no-op if socket_callback has already
-                // removed this fd above (CURL_POLL_REMOVE). Under LT this
-                // is a no-op.
-                self->loop_.rearm_io(static_cast<int>(s));
-            });
+                    // Under APOSTOL_EPOLL_ET the fd was armed with EPOLLONESHOT
+                    // and the kernel disabled further delivery. Rearm so libcurl
+                    // receives subsequent IO events (it manages the mask itself
+                    // via socket_callback → modify_io when direction changes).
+                    // rearm_io is a silent no-op if socket_callback has already
+                    // removed this fd above (CURL_POLL_REMOVE). Under LT this
+                    // is a no-op.
+                    loop_.rearm_io(static_cast<int>(s));
+                });
+        } catch (...) {
+            // The loop cannot watch this socket (a closed number, no memory):
+            // curl hears it failed, as for a socket lost later.
+            report_lost(s);
+            return;
+        }
+        fds.push_back(s);   // only once the loop holds it
     }
+}
 
-    return 0;
+// Tell curl, from a one-shot timer, that socket `s` failed — curl_multi_socket_action
+// may not be called from inside socket_callback. False when the timer cannot
+// be armed.
+bool CurlClient::report_lost(curl_socket_t s) noexcept
+{
+    try {
+        if (std::find(lost_fds_.begin(), lost_fds_.end(), s) == lost_fds_.end())
+            lost_fds_.push_back(s);
+        if (lost_timer_ == EventLoop::kInvalidTimer)
+            lost_timer_ = loop_.add_timer(std::chrono::milliseconds(1),
+                [this]() {
+                    lost_timer_ = EventLoop::kInvalidTimer;
+                    auto lost = std::move(lost_fds_);
+                    lost_fds_.clear();
+                    int still_running = 0;
+                    for (auto fd : lost)
+                        curl_multi_socket_action(multi_, fd, CURL_CSELECT_ERR, &still_running);
+                    check_multi_info();
+                },
+                /*repeat=*/false);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 // ─── curl_multi timer callback ──────────────────────────────────────────────
@@ -382,23 +437,31 @@ int CurlClient::timer_callback(CURLM* /*multi*/, long timeout_ms, void* clientp)
     // 0 means call socket_action immediately
     auto interval = std::chrono::milliseconds(timeout_ms == 0 ? 1 : timeout_ms);
 
-    self->timer_id_ = self->loop_.add_timer(interval,
-        [self]() {
-            // Order is load-bearing: clear timer_id_ HERE, before the calls below —
-            // never after them. check_multi_info() runs completion callbacks, and a
-            // callback may start a new request (a nested userinfo fetch),
-            // which schedules a fresh timer via timer_callback and stores its new
-            // timer_id_. Clearing to kInvalidTimer after these calls would clobber that
-            // id: the new timer would stay armed while we believe we hold none, and
-            // timer_callback would never cancel it — the same trap the socket handler
-            // above was fixed for. Clear our own (now-firing) one-shot id first, then
-            // let curl drive whatever comes next.
-            self->timer_id_ = EventLoop::kInvalidTimer;
-            int still_running = 0;
-            curl_multi_socket_action(self->multi_, CURL_SOCKET_TIMEOUT, 0, &still_running);
-            self->check_multi_info();
-        },
-        /*repeat=*/false);
+    // Called from libcurl's frames: a timer the loop cannot arm is never an
+    // exception through them, and never -1 either — libcurl would mark the
+    // multi handle dead, and every later request of this client would fail.
+    // Without the timer curl is driven by socket events, and asks again for a
+    // timer on the next one or the next request.
+    try {
+        self->timer_id_ = self->loop_.add_timer(interval,
+            [self]() {
+                // Order is load-bearing: clear timer_id_ HERE, before the calls below —
+                // never after them. check_multi_info() runs completion callbacks, and a
+                // callback may start a new request (a nested userinfo fetch),
+                // which schedules a fresh timer via timer_callback and stores its new
+                // timer_id_. Clearing to kInvalidTimer after these calls would clobber that
+                // id: the new timer would stay armed while we believe we hold none, and
+                // timer_callback would never cancel it — the same trap the socket handler
+                // above was fixed for. Clear our own (now-firing) one-shot id first, then
+                // let curl drive whatever comes next.
+                self->timer_id_ = EventLoop::kInvalidTimer;
+                int still_running = 0;
+                curl_multi_socket_action(self->multi_, CURL_SOCKET_TIMEOUT, 0, &still_running);
+                self->check_multi_info();
+            },
+            /*repeat=*/false);
+    } catch (...) {
+    }
 
     return 0;
 }
@@ -417,11 +480,17 @@ size_t CurlClient::write_callback(char* ptr, size_t size, size_t nmemb, void* us
         return 0;
     }
 
-    if (xfer->on_write) {
-        xfer->on_write(std::string_view(ptr, total));
-    }
+    // Called from libcurl's frames: a throw from the caller's handler or from
+    // the append ends this transfer (a short count — CURLE_WRITE_ERROR), not
+    // the process.
+    try {
+        if (xfer->on_write)
+            xfer->on_write(std::string_view(ptr, total));
 
-    xfer->body.append(ptr, total);
+        xfer->body.append(ptr, total);
+    } catch (...) {
+        return 0;
+    }
     return total;
 }
 
@@ -439,9 +508,13 @@ size_t CurlClient::header_callback(char* buffer, size_t size, size_t nitems, voi
 
         auto sep = line.find(": ");
         if (sep != std::string_view::npos) {
-            xfer->response_headers.emplace_back(
-                std::string(line.substr(0, sep)),
-                std::string(line.substr(sep + 2)));
+            try {
+                xfer->response_headers.emplace_back(
+                    std::string(line.substr(0, sep)),
+                    std::string(line.substr(sep + 2)));
+            } catch (...) {
+                return 0;   // as write_callback: the transfer fails, the process goes on
+            }
         }
     }
 

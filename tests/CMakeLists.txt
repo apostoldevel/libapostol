@@ -320,6 +320,14 @@ target_compile_options(fetch_redirect_test PRIVATE -Wall -Wextra -Wpedantic -Wno
 add_test(NAME fetch_redirect COMMAND fetch_redirect_test)
 set_tests_properties(fetch_redirect PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
+# curl_teardown_test — destroying a CurlClient with an idle, pooled, pending,
+# resolving or connecting transfer does not end the process.
+add_executable(curl_teardown_test curl_teardown_test.cpp)
+target_link_libraries(curl_teardown_test PRIVATE apostol)
+target_compile_options(curl_teardown_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+add_test(NAME curl_teardown COMMAND curl_teardown_test)
+set_tests_properties(curl_teardown PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
 # process_model_test — the master and a failed fork, the pid file, a daemon's
 # umask, a failed privilege switch, the crash report; one case per test.
 add_executable(process_model_test process_model_test.cpp)

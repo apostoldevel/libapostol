@@ -80,6 +80,10 @@ public:
     static constexpr std::size_t kDefaultMaxResponseSize = 64 * 1024 * 1024;
     void set_max_response_size(std::size_t bytes) noexcept { max_response_size_ = bytes; }
     void set_proxy(std::string_view proxy) { proxy_ = std::string(proxy); }
+    /// A PEM file of certificates to verify servers against, in place of
+    /// libcurl's default bundle; empty — the default. Applies to requests
+    /// started after the call.
+    void set_ca_file(std::string_view path) { ca_file_ = std::string(path); }
 
 private:
     struct Transfer;
@@ -88,6 +92,8 @@ private:
     static int socket_callback(CURL* easy, curl_socket_t s, int what,
                                void* clientp, void* socketp);
     static int timer_callback(CURLM* multi, long timeout_ms, void* clientp);
+    void on_socket(curl_socket_t s, int what);
+    bool report_lost(curl_socket_t s) noexcept;
 
     // curl_easy callbacks (static)
     static size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata);
@@ -105,6 +111,7 @@ private:
     long        timeout_ms_{0};
     std::size_t max_response_size_{kDefaultMaxResponseSize};
     std::string proxy_;
+    std::string ca_file_;
 
     // Track registered socket fds so we can clean up properly
     std::vector<curl_socket_t> registered_fds_;
