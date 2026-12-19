@@ -18,6 +18,17 @@
 //   stop_throws  a worker whose second module throws in on_stop, SIGTERM: the
 //           exception leaves the worker, and its first module is still
 //           destroyed with the loop alive.
+//   custom  a master with one worker and a custom process (a ProcessModule),
+//           SIGTERM: the process module is destroyed with its loop alive, and
+//           the master exits 0.
+//   custom_start_fails  a process module that registers its descriptor and
+//           then throws in on_start: it is destroyed with the loop alive.
+//   custom_stop_throws  a process module that throws in on_stop, SIGTERM: the
+//           exception leaves the custom process, and the module is still
+//           destroyed with the loop alive.
+//
+// The custom cases need WITH_POSTGRESQL (custom processes do), not a server:
+// no connection is configured.
 //
 // Usage: module_teardown_test <case> <dir>
 // Exit: 0 pass, 1 fail, 2 usage.
@@ -25,6 +36,9 @@
 #include "apostol/application.hpp"
 #include "apostol/event_loop.hpp"
 #include "apostol/module.hpp"
+#ifdef WITH_POSTGRESQL
+#include "apostol/process_module.hpp"
+#endif
 
 #include <fmt/format.h>
 
@@ -158,9 +172,12 @@ private:
     int         fd_{-1};
 };
 
-// What the second module of a case does wrong.
+// What the second module of a case does wrong — or, in a custom case, the
+// process module.
 enum class Fault { none, start, stop };
 Fault g_fault = Fault::none;
+
+bool custom_case();
 
 class Faulty final : public Module
 {
@@ -180,6 +197,56 @@ public:
     }
 };
 
+// A custom case: the application registers a ProcessProbe.
+bool g_custom = false;
+
+#ifdef WITH_POSTGRESQL
+// A process module holding a descriptor in the loop of its custom process,
+// from on_start on; what it does wrong is g_fault.
+
+class ProcessProbe final : public ProcessModule
+{
+public:
+    ~ProcessProbe() override
+    {
+        if (fd_ < 0 || loop_ == nullptr)
+            return;
+        {
+            std::ofstream f(marks_file(), std::ios::app);
+            f << "custom " << (registered_with_epoll(fd_) ? "alive" : "gone") << '\n';
+        }
+        loop_->remove_io(fd_);
+        ::close(fd_);
+    }
+
+    std::string_view name() const override { return "ProcessProbe"; }
+
+    void on_start(EventLoop& loop, Application&) override
+    {
+        loop_ = &loop;
+        fd_   = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (fd_ >= 0)
+            loop.add_io(fd_, EPOLLIN, [](uint32_t) {});
+        {
+            std::ofstream f(marks_file(), std::ios::app);
+            f << "custom started\n";
+        }
+        if (g_fault == Fault::start)
+            throw std::runtime_error("process on_start refused by the test");
+    }
+
+    void on_stop() override
+    {
+        if (g_fault == Fault::stop)
+            throw std::runtime_error("process on_stop refused by the test");
+    }
+
+private:
+    EventLoop* loop_{nullptr};
+    int        fd_{-1};
+};
+#endif
+
 class TestApp final : public Application
 {
 public:
@@ -190,7 +257,7 @@ protected:
     {
         module_manager().add_module(
             std::make_unique<LoopProbe>(loop, role() == ProcessRole::single ? "single" : "worker"));
-        if (g_fault != Fault::none)
+        if (g_fault != Fault::none && !custom_case())
             module_manager().add_module(std::make_unique<Faulty>());
         start_http_server(loop);
     }
@@ -199,6 +266,14 @@ protected:
     {
         module_manager().add_module(std::make_unique<LoopProbe>(loop, "helper"));
     }
+
+#ifdef WITH_POSTGRESQL
+    void create_custom_processes() override
+    {
+        if (g_custom)
+            add_custom_process(std::make_unique<ProcessProbe>());
+    }
+#endif
 };
 
 pid_t start_app()
@@ -325,12 +400,61 @@ void case_stop_throws()
     expect_marks({"worker"});
 }
 
+#ifdef WITH_POSTGRESQL
+void case_custom()
+{
+    g_custom = true;
+    config(R"("master": true, "helper": false, "user": "")");
+    const pid_t master = start_app();
+    check(wait_for([] { return marked("worker started") && marked("custom started"); }, 10s),
+          "the worker and the custom process start");
+    ::kill(master, SIGTERM);
+    check(wait_exit(master, 20s) == 0, "SIGTERM: the master exits 0");
+    expect_marks({"worker", "custom"});
+}
+
+void case_custom_start_fails()
+{
+    g_custom = true;
+    g_fault  = Fault::start;
+    config(R"("master": true, "helper": false, "user": "")");
+    const pid_t master = start_app();
+    check(wait_for([] { return marked("custom started"); }, 10s), "the custom process starts");
+    // The process leaves at once, and the master starts it again after a
+    // while; each copy writes its module's mark on the way out.
+    check(wait_for([] { return read_file(marks_file()).find("custom alive") != std::string::npos
+                               || read_file(marks_file()).find("custom gone") != std::string::npos; }, 5s),
+          "the module of the failed process is destroyed");
+    ::kill(master, SIGTERM);
+    check(wait_exit(master, 20s) == 0, "SIGTERM: the master exits 0");
+    check(read_file(error_log()).find("process on_start refused by the test") != std::string::npos,
+          "the exception of on_start is logged");
+    expect_marks({"custom"});
+}
+
+void case_custom_stop_throws()
+{
+    g_custom = true;
+    g_fault  = Fault::stop;
+    config(R"("master": true, "helper": false, "user": "")");
+    const pid_t master = start_app();
+    check(wait_for([] { return marked("custom started"); }, 10s), "the custom process starts");
+    ::kill(master, SIGTERM);
+    check(wait_exit(master, 20s) >= 0, "SIGTERM: the master exits");
+    check(read_file(error_log()).find("process on_stop refused by the test") != std::string::npos,
+          "the exception of on_stop leaves the custom process");
+    expect_marks({"custom"});
+}
+#endif
+
+bool custom_case() { return g_custom; }
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     if (argc != 3) {
-        std::fprintf(stderr, "usage: module_teardown_test <single|master|start_fails|stop_throws> <dir>\n");
+        std::fprintf(stderr, "usage: module_teardown_test <single|master|start_fails|stop_throws|custom|custom_start_fails|custom_stop_throws> <dir>\n");
         return 2;
     }
     const std::string which = argv[1];
@@ -347,6 +471,14 @@ int main(int argc, char* argv[])
         case_start_fails();
     else if (which == "stop_throws")
         case_stop_throws();
+#ifdef WITH_POSTGRESQL
+    else if (which == "custom")
+        case_custom();
+    else if (which == "custom_start_fails")
+        case_custom_start_fails();
+    else if (which == "custom_stop_throws")
+        case_custom_stop_throws();
+#endif
     else {
         std::fprintf(stderr, "unknown case: %s\n", which.c_str());
         return 2;

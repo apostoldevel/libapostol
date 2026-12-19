@@ -341,13 +341,17 @@ foreach(case fork_retry own_pid pid_mode privilege crash_fd crash_reload
     set_tests_properties(process_model_${case} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 endforeach()
 
-# module_teardown_test — the modules of a single process, a worker and the
-# helper are destroyed while their event loop is alive, also when the start
-# fails or on_stop throws; one case per test.
+# module_teardown_test — the modules of a single process, a worker, the helper
+# and a custom process are destroyed while their event loop is alive, also
+# when the start fails or on_stop throws; one case per test.
 add_executable(module_teardown_test module_teardown_test.cpp)
 target_link_libraries(module_teardown_test PRIVATE apostol)
 target_compile_options(module_teardown_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-foreach(case single master start_fails stop_throws)
+set(module_teardown_cases single master start_fails stop_throws)
+if(WITH_POSTGRESQL)
+    list(APPEND module_teardown_cases custom custom_start_fails custom_stop_throws)
+endif()
+foreach(case ${module_teardown_cases})
     add_test(NAME module_teardown_${case}
              COMMAND module_teardown_test ${case} "${CMAKE_CURRENT_BINARY_DIR}/module_teardown_${case}.d")
     set_tests_properties(module_teardown_${case} PROPERTIES TIMEOUT 60)

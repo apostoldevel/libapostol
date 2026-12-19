@@ -1774,7 +1774,41 @@ void Application::custom_process_run(CustomProcess& proc)
 
     // 4. EventLoop + signal handlers
     EventLoop loop;
-    attach_ipc(loop, ProcessRole::custom, proc.name());
+    EventLoop::TimerId heartbeat_timer      = EventLoop::kInvalidTimer;
+    EventLoop::TimerId pool_heartbeat_timer = EventLoop::kInvalidTimer;
+    // Declared before the guard below: on an exception the guard runs first
+    // and the lock goes after it, as on the normal exit.
+    std::unique_ptr<PgLeaderLock> lock;
+
+    // The process object (a ProcessModule inside its ModuleProcess), and the
+    // modules it may have registered, are destroyed while the loop and the
+    // pools are alive: their destructors, and those of the clients they own,
+    // may cancel a timer, take a descriptor off the loop or call into a pool.
+    // Left alone, the object lived in custom_processes_ until ~Application —
+    // never, in a child that leaves by std::exit(). The heartbeat timers,
+    // which call into the object, are cancelled first.
+    //
+    // The exits below call it; the guard calls it however the function is
+    // left, an exception included. A second call does nothing: the timer ids
+    // are reset, the entry is found by the address of `proc` and holds null
+    // after the first call. `proc` is compared there, never dereferenced — and
+    // must not be used anywhere after the first call (proc_name stands in).
+    const std::string proc_name(proc.name());
+    auto release_loop_users = [this, &proc, &loop, &heartbeat_timer, &pool_heartbeat_timer] {
+        for (auto* t : {&heartbeat_timer, &pool_heartbeat_timer})
+            if (*t != EventLoop::kInvalidTimer) {
+                loop.cancel_timer(*t);
+                *t = EventLoop::kInvalidTimer;
+            }
+        module_manager_.clear();
+        auto it = std::find_if(custom_processes_.begin(), custom_processes_.end(),
+            [&proc](const CustomProcessEntry& cp) { return cp.process.get() == &proc; });
+        if (it != custom_processes_.end())
+            it->process.reset();
+        stop_db();
+    };
+    AtExit release_on_exit(release_loop_users);
+    attach_ipc(loop, ProcessRole::custom, proc_name);
 
     loop.add_signal(SIGTERM, stop_signal(loop));
     loop.add_signal(SIGQUIT, stop_signal(loop));
@@ -1787,8 +1821,6 @@ void Application::custom_process_run(CustomProcess& proc)
     });
 
     bool started = false;
-    EventLoop::TimerId heartbeat_timer      = EventLoop::kInvalidTimer;
-    EventLoop::TimerId pool_heartbeat_timer = EventLoop::kInvalidTimer;
     PgLeaderLock* gate = nullptr;   // set under "leader"
 
     // Steps 5–7: what the process does once it may. Run at once, or — under
@@ -1872,16 +1904,16 @@ void Application::custom_process_run(CustomProcess& proc)
     };
 
     bool stopping = false;
-    std::unique_ptr<PgLeaderLock> lock;
     try {
-        lock = run_as_leader(loop, proc.name(),
+        lock = run_as_leader(loop, proc_name,
             config_->get_bool(fmt::format("module.{}.leader", proc.name()), settings_.leader),
             stopping, [&start, &loop] { if (!start()) loop.stop(); });
         gate = lock.get();
         leader_lock_ = lock.get();
     } catch (const std::exception& e) {
-        logger_->error("{} process '{}' startup failed: {}", name_, proc.name(), e.what());
+        logger_->error("{} process '{}' startup failed: {}", name_, proc_name, e.what());
         detach_ipc();
+        release_loop_users();
         exit_code_ = 1;
         return;
     }
@@ -1889,7 +1921,7 @@ void Application::custom_process_run(CustomProcess& proc)
     const bool up = lock || start();
     if (!up && !started) {
         detach_ipc();
-        stop_db();
+        release_loop_users();   // proc is gone from here on
         return;
     }
     // A start that failed once on_start() had run goes to the stop below.
@@ -1908,8 +1940,11 @@ void Application::custom_process_run(CustomProcess& proc)
     close_listener();
     if (started) {
         loop.cancel_timer(heartbeat_timer);
-        if (pool_heartbeat_timer != EventLoop::kInvalidTimer)
+        heartbeat_timer = EventLoop::kInvalidTimer;
+        if (pool_heartbeat_timer != EventLoop::kInvalidTimer) {
             loop.cancel_timer(pool_heartbeat_timer);
+            pool_heartbeat_timer = EventLoop::kInvalidTimer;
+        }
         try {
             proc.on_stopping();
         } catch (const std::exception& e) {
@@ -1922,14 +1957,14 @@ void Application::custom_process_run(CustomProcess& proc)
                   [&proc] { proc.on_stop(); });
     }
     detach_ipc();
-    stop_db();
+    release_loop_users();   // proc is gone from here on
     // Last: the lock goes with its connection, and a standby elsewhere starts
     // only once this process has finished its work.
     lock.reset();
 
     if (started || exit_code_ == 0)
         logger_->notice("{} process '{}' exiting (pid={})",
-                        name_, proc.name(), ::getpid());
+                        name_, proc_name, ::getpid());
 }
 
 #else
