@@ -222,6 +222,16 @@ target_compile_options(pg_server_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unus
 add_test(NAME pg_server COMMAND pg_server_test)
 set_tests_properties(pg_server PROPERTIES TIMEOUT 60)
 
+# pg_session_test — set_session_timeout() against a scripted server that ends
+# a session idle past its idle_session_timeout: a live client keeps its
+# sessions, a stopped one loses them, refusals are asked again with a growing
+# wait. Five client processes side by side, about 20 s.
+add_executable(pg_session_test pg_session_test.cpp)
+target_link_libraries(pg_session_test PRIVATE apostol)
+target_compile_options(pg_session_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+add_test(NAME pg_session COMMAND pg_session_test)
+set_tests_properties(pg_session PROPERTIES TIMEOUT 90)
+
 # http_framing_test — one Content-Length per response; content_length() of a
 # value that does not fit; ".." segments in is_safe_path(); query decoding;
 # "Expect: 100-continue" answered before the body, after the answers due.

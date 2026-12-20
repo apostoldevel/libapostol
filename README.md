@@ -471,6 +471,33 @@ attempts, not per connection: a pool and its listener that meet one dead
 server together count it once. A server back after a long outage is tried
 within 4 s.
 
+### A client that disappears
+
+The other way round: a client host lost without closing its sockets (a VM
+gone, a network cut) leaves its pool and LISTEN sessions open on the server,
+and its slots on a pooler in front of it, until the server's TCP keepalive
+notices — two hours by default. **`postgres.session_timeout`** (seconds,
+default `60`; `0` — off; otherwise `20`–`86400`, checked with the file) asks
+every session of every pool, the LISTEN one included, for
+`idle_session_timeout` of that length as soon as it is up (PostgreSQL 14+; on an
+older server the statement sets nothing and answers with no row). A session silent for a quarter of the limit is
+asked again, so a live client never goes idle that long; a vanished one has
+its sessions ended by the server within the limit after its last statement.
+With `postgres.reset: "all"` the statement goes behind `RESET ALL` with every
+query.
+
+- The session must be the client's own: directly, or through a pooler in
+  `session` mode. Under transaction pooling the setting lands on whatever
+  server connection the statement gets — turn the key off there.
+- A server or pooler that refuses the statement is asked again after twice
+  the previous wait, up to an hour (or a quarter of the limit, if longer), and
+  each refusal is logged at `warn` with that wait. Such a session is then
+  quiet for longer: an idle limit of the pooler's own is no longer kept off by
+  the refused statements. A session that accepted it once is asked every
+  quarter of the limit whatever it answers later: its timeout stands.
+- With `postgres.reset: "all"` the statement is part of every query's reset:
+  where it is refused, every query fails. Turn the key off there.
+
 ### WebSockets nobody writes to
 
 A WebSocket tunnel with no traffic can be cut on the way — a proxy's idle

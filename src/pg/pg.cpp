@@ -1149,6 +1149,9 @@ void PgPool::on_io(PgConnection& conn, uint32_t events)
                 if (conn.state() == PgConnState::Ready) {
                     const PgQuery* raw_q = conn.current_query();
                     conn.set_current_query(nullptr);
+                    // No result is no answer: a probe's is neither
+                    // accepted nor refused, and nothing changes.
+                    (void)conn.take_probing();
                     start_retirement_now(conn);
                     if (raw_q) {
                         auto it = std::find_if(inflight_.begin(), inflight_.end(),
@@ -1198,6 +1201,8 @@ void PgPool::on_io(PgConnection& conn, uint32_t events)
 
             const PgQuery* raw_q = conn.current_query();
             conn.set_current_query(nullptr);
+            if (conn.take_probing())
+                note_probe_answer(conn, results);
 
             // Free, before any handler runs: a handler that sends the next
             // query takes this connection again at once when it is the only
@@ -3000,6 +3005,7 @@ bool PgPool::probe(PgConnection& conn)
     conn.set_current_query(raw_q);
     conn.set_reset_results(0);
     conn.keep_idle_since();
+    conn.set_probing();
 
     const bool sent = conn.send_query(session_sql_);
     std::string refused;
@@ -3021,6 +3027,7 @@ bool PgPool::probe(PgConnection& conn)
     // As dispatch_queue() does with a query it could not send — but nobody
     // waits for this one: it is dropped, not re-queued.
     conn.set_current_query(nullptr);
+    (void)conn.take_probing();
     inflight_.pop_back();
     conn.set_state(PgConnState::Error);
     if (pg_logger_)
@@ -3028,6 +3035,30 @@ bool PgPool::probe(PgConnection& conn)
                           conn_tag(conn), refused.empty() ? "" : ": ", refused);
     try_reconnect(conn);
     return false;
+}
+
+std::chrono::milliseconds PgPool::probe_quiet() const
+{
+    return std::max<std::chrono::milliseconds>(std::chrono::seconds(1), session_timeout_ / 4);
+}
+
+void PgPool::note_probe_answer(PgConnection& conn, const std::vector<PgResult>& results)
+{
+    if (results.empty())
+        return;   // no answer: nothing to record
+    const auto bad = std::find_if(results.begin(), results.end(),
+        [](const PgResult& r) { return !r.ok(); });
+    const bool accepted = bad == results.end();
+    conn.probe_answered(accepted);
+    if (accepted || !pg_logger_)
+        return;
+    // The error itself is logged where the answer is read; this line says
+    // what follows from it.
+    const auto wait = std::chrono::duration_cast<std::chrono::seconds>(conn.probe_delay(probe_quiet()));
+    upkeep(pg_logger_, "session probe refused", [&] {
+        pg_logger_->warn("{} Session timeout refused by the server ({} time(s) in a row), asked again after {}s of silence",
+                         conn_tag(conn), conn.probe_refusals(), wait.count());
+    });
 }
 
 void PgPool::arm_probe_timer() noexcept
@@ -3065,7 +3096,7 @@ void PgPool::on_probe_timer()
         return;
 
     const auto now   = std::chrono::steady_clock::now();
-    const auto quiet = std::max(std::chrono::seconds(1), session_timeout_ / 4);
+    const auto quiet = probe_quiet();
 
     upkeep(pg_logger_, "session probe", [&] {
         // Collected first: probe() may reset a connection, never removes one,
@@ -3074,7 +3105,7 @@ void PgPool::on_probe_timer()
         for (const auto& c : conns_)
             if (c->state() == PgConnState::Ready && !c->current_query() && !c->cancel_pending()
                 && c->idle_outside_transaction()
-                && (!c->session_armed() || now - c->sent_at() >= quiet))
+                && c->probe_due(now, quiet))
                 due.push_back(c.get());
         // Not the whole pool Busy at once: with two or more due, the one that
         // spoke last waits for the next tick and stays ready for a query.
@@ -3091,7 +3122,7 @@ void PgPool::on_probe_timer()
     upkeep(pg_logger_, "listener session probe", [&] {
         if (listener_ && listener_->state() == PgConnState::Ready && !listener_query_
             && listener_queue_.empty() && pending_listens_.empty()
-            && now - listener_->sent_at() >= quiet)
+            && listener_->probe_due(now, quiet))
         {
             auto q = std::make_unique<PgQuery>(session_sql_, /*quiet=*/true);
             q->mark_detached();   // nobody waits for it
@@ -3545,6 +3576,11 @@ void PgPool::deliver_listener_query(std::vector<PgResult> results)
     if (bad != results.end() && pg_logger_ && listener_)
         pg_logger_->error("{} Listener Query {} failed: {}", conn_tag(*listener_), q->id(),
                           result_error_text(*bad));
+
+    // The listener's probe (set_session_timeout()): nobody waits for it,
+    // but its answer decides when it is sent again.
+    if (listener_ && !session_sql_.empty() && q->quiet() && q->sql() == session_sql_)
+        note_probe_answer(*listener_, results);
 
     if (bad == results.end() || !q->has_exception_handler())
         q->deliver(std::move(results));

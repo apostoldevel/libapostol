@@ -7,6 +7,7 @@
 
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -371,6 +372,51 @@ public:
     bool session_armed() const        { return session_armed_; }
     void set_session_armed(bool armed) { session_armed_ = armed; }
 
+    /// The statement in flight on this pool connection is the probe; its
+    /// answer goes to probe_answered(). take_probing() reads and clears it.
+    void set_probing() { probing_ = true; }
+    bool take_probing() { const bool p = probing_; probing_ = false; return p; }
+
+    /// The server's answer to a probe. Accepted — the session has its
+    /// timeout from now on, and a refusal later leaves it in force (the
+    /// failed statement rolls back only itself). Refused — counted, until one
+    /// is accepted.
+    void probe_answered(bool accepted)
+    {
+        if (accepted) {
+            probe_accepted_ = true;
+            probe_refusals_ = 0;
+        } else if (probe_refusals_ < 30) {
+            ++probe_refusals_;
+        }
+    }
+    unsigned probe_refusals() const { return probe_refusals_; }
+
+    /// How long after sent_at() the next probe waits, `quiet` being a quarter
+    /// of the session timeout. A session the server has a timeout for — or
+    /// may have: nothing answered yet — is asked every `quiet`, or it would be
+    /// ended. One whose every probe so far was refused has no timeout to keep
+    /// off: it waits twice as long after each refusal, up to an hour (`quiet`,
+    /// if that is longer), so that a server that refuses is not asked again
+    /// and again for nothing.
+    std::chrono::milliseconds probe_delay(std::chrono::milliseconds quiet) const
+    {
+        if (probe_accepted_ || probe_refusals_ == 0)
+            return quiet;
+        const auto cap = std::max<std::chrono::milliseconds>(quiet, std::chrono::hours(1));
+        auto d = quiet;
+        for (unsigned i = 0; i < probe_refusals_ && d < cap; ++i)
+            d *= 2;
+        return std::min(d, cap);
+    }
+
+    /// The session is due a probe at `now` (`quiet` as for probe_delay()):
+    /// never asked, or silent for probe_delay() since its last statement.
+    bool probe_due(std::chrono::steady_clock::time_point now, std::chrono::milliseconds quiet) const
+    {
+        return !session_armed_ || now - sent_at_ >= probe_delay(quiet);
+    }
+
     /// When this connection's lifetime is up (PgPool::set_lifetime()): stamped
     /// by the pool each time a connect or reset completes; max() — never.
     std::chrono::steady_clock::time_point retire_at() const { return retire_at_; }
@@ -432,6 +478,9 @@ private:
         sent_at_         = {};
         keep_idle_since_ = false;
         session_armed_   = false;
+        probing_         = false;
+        probe_accepted_  = false;
+        probe_refusals_  = 0;
     }
 
     std::unique_ptr<PGconn, decltype(&PQfinish)> conn_;
@@ -445,6 +494,9 @@ private:
     std::chrono::steady_clock::time_point sent_at_{};
     bool                                  keep_idle_since_{false};
     bool                                  session_armed_{false};
+    bool                                  probing_{false};
+    bool                                  probe_accepted_{false};
+    unsigned                              probe_refusals_{0};
     std::chrono::steady_clock::time_point retire_at_{std::chrono::steady_clock::time_point::max()};
     std::uint64_t                         cancel_pending_{0};
     std::string      conninfo_;
@@ -632,6 +684,12 @@ public:
     /// session ended within the limit after its last statement. Such a probe
     /// is not use: a connection's idle time (set_idle_timeout()) runs on
     /// through it.
+    ///
+    /// A session whose every probe the server has refused (a pooler or a
+    /// server that does not take the setting) has no timeout to keep off: it
+    /// is asked again after twice the wait of the last refusal, up to an hour,
+    /// and each refusal is logged with that wait. Once one is accepted, the
+    /// session is asked every quarter of the limit whatever later answers are.
     ///
     /// With set_reset() given "all", RESET ALL would take the setting back:
     /// the statement is sent behind it with every query.
@@ -929,6 +987,13 @@ private:
     /// The periodic look for sessions due a probe; arm_probe_timer() starts it.
     void arm_probe_timer() noexcept;
     void on_probe_timer();
+    /// The answer to a probe on `conn` — a pool connection or the listener:
+    /// recorded (PgConnection::probe_answered()), a refusal logged with when
+    /// the session is asked again.
+    void note_probe_answer(PgConnection& conn, const std::vector<PgResult>& results);
+    /// A quarter of the session timeout, at least a second: the silence after
+    /// which a session is asked again.
+    std::chrono::milliseconds probe_quiet() const;
 
     /// Take the reset's results off the head of a complete batch. A reset that
     /// failed stays: the query behind it did not run, and its caller learns why.
