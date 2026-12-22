@@ -32,6 +32,9 @@
 //                 left: it is tried again once the limits are back.
 //   reload_spawn  SIGHUP starts the new workers through spawn_workers(), the
 //                 application's own when it has one.
+//   stop_kind     Application::terminating() in a module's on_stop(): false in a
+//                 worker replaced on SIGHUP, true in one stopped by SIGTERM to
+//                 the master and in a single process stopped by SIGINT.
 //   privilege_stop a privilege switch that fails once the modules have
 //                 started: their on_stop() runs before the exit with code 1.
 //
@@ -139,11 +142,13 @@ bool log_has(const std::string& what, std::size_t times = 1)
 
 fs::path spawns_file()  { return g_dir / "spawns"; }
 fs::path stopped_file() { return g_dir / "stopped"; }
+fs::path kinds_file()   { return g_dir / "kinds"; }
 
 // A worker module that leaves a mark when it is stopped.
 class StopMark final : public Module
 {
 public:
+    explicit StopMark(const Application& app) : app_(app) {}
     std::string_view name() const override { return "StopMark"; }
     bool enabled() const override { return true; }
     bool execute(const HttpRequest&, HttpResponse&) override { return false; }
@@ -151,7 +156,12 @@ public:
     {
         std::ofstream f(stopped_file(), std::ios::app);
         f << ::getpid() << '\n';
+        std::ofstream k(kinds_file(), std::ios::app);
+        k << ::getpid() << (app_.terminating() ? " terminating\n" : " replaced\n");
     }
+
+private:
+    const Application& app_;
 };
 
 class TestApp final : public Application
@@ -162,7 +172,7 @@ public:
 protected:
     void on_worker_start(EventLoop&) override
     {
-        module_manager().add_module(std::make_unique<StopMark>());
+        module_manager().add_module(std::make_unique<StopMark>(*this));
     }
 
     void spawn_workers() override
@@ -377,6 +387,33 @@ void case_reload_spawn()
     check(calls == 2, fmt::format("both through the application's spawn_workers() ({} calls)", calls));
     ::kill(master, SIGTERM);
     check(wait_exit(master, 15s) == 0, "SIGTERM: the master exits 0");
+}
+
+void case_stop_kind()
+{
+    const auto stopped_as = [](pid_t pid, const char* kind) {
+        return wait_for([&] { return count_of(read_file(kinds_file()), fmt::format("{} {}\n", pid, kind)) == 1; }, 10s);
+    };
+
+    config(R"("master": true, "helper": false, "user": "")");
+    const pid_t master = start_app();
+    check(wait_for([&] { return nth_worker(1) > 1; }, 10s), "the worker is spawned");
+    const pid_t first = nth_worker(1);
+    ::kill(master, SIGHUP);
+    check(stopped_as(first, "replaced"), "SIGHUP: the worker it replaces is not terminating");
+    check(wait_for([&] { return nth_worker(2) > 1; }, 10s), "the new worker is spawned");
+    const pid_t second = nth_worker(2);
+    ::kill(master, SIGTERM);
+    check(wait_exit(master, 15s) == 0, "SIGTERM: the master exits 0");
+    check(stopped_as(second, "terminating"), "SIGTERM: the worker is terminating");
+
+    config(R"("master": false, "helper": false, "user": "")");
+    const pid_t single = start_app();
+    check(wait_for([&] { return log_has(fmt::format("single process started (pid={})", single)); }, 10s),
+          "the single process starts");
+    ::kill(single, SIGINT);
+    check(wait_exit(single, 15s) == 0, "SIGINT: the single process exits 0");
+    check(stopped_as(single, "terminating"), "SIGINT: the single process is terminating");
 }
 
 void case_privilege_stop()
@@ -669,6 +706,7 @@ int main(int argc, char* argv[])
     else if (name == "daemon_refused") case_daemon_refused();
     else if (name == "fork_retry_nofd") case_fork_retry_nofd();
     else if (name == "reload_spawn")   case_reload_spawn();
+    else if (name == "stop_kind")      case_stop_kind();
     else if (name == "privilege_stop") case_privilege_stop();
     else {
         std::fprintf(stderr, "process_model_test: unknown case '%s'\n", name.c_str());

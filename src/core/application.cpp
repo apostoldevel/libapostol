@@ -1371,6 +1371,10 @@ EventLoop::SignalCallback Application::stop_signal(EventLoop& loop)
     // master forwarding its own SIGTERM make two of them for every child. The
     // bound is the master's SIGKILL.
     return [this, &loop](const signalfd_siginfo& si) {
+        // Before the check: a master that stops while a worker it replaced is
+        // still finishing sends that worker a SIGTERM after the SIGQUIT.
+        if (si.ssi_signo != SIGQUIT)
+            terminating_ = true;
         if (stop_signalled_)
         {
             logger_->notice("{}: signal {} ignored — already stopping", name_, si.ssi_signo);
@@ -1411,7 +1415,10 @@ void Application::single_run()
 
     loop.add_signal(SIGTERM, stop_signal(loop));
     // SIGINT stops at once, the second time as well: a developer's Ctrl-C.
-    loop.add_signal(SIGINT,  [&loop](const signalfd_siginfo&) { loop.stop(); });
+    loop.add_signal(SIGINT,  [this, &loop](const signalfd_siginfo&) {
+        terminating_ = true;
+        loop.stop();
+    });
     loop.add_signal(SIGQUIT, stop_signal(loop));
     loop.add_signal(SIGHUP, [this](const signalfd_siginfo&) {
         // During the stop (the loop runs again to finish the work in flight)

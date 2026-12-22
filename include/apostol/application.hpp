@@ -30,6 +30,10 @@
 #include <string_view>
 #include <vector>
 
+// Application::terminating() is there: for a module that is also built against
+// an earlier libapostol.
+#define APOSTOL_APP_TERMINATING 1
+
 namespace apostol
 {
 
@@ -75,6 +79,16 @@ public:
     int run(int argc, char* argv[]);
 
     std::string_view app_name() const noexcept { return name_; }
+
+    /// True once this process has been told to end for good — SIGTERM or SIGINT,
+    /// which the master sends to every child when it stops itself. False while
+    /// it runs and in a stop by SIGQUIT: the master replaces a worker with it on
+    /// SIGHUP, and a successor is serving already. For Module::on_stop(): what
+    /// says "this node is gone" is said only when this is true.
+    ///
+    /// A SIGQUIT to the master ends every child by SIGQUIT too, and a child
+    /// cannot tell it from a replacement: false there as well.
+    bool terminating() const noexcept { return terminating_; }
 
     /// This copy of the application: "node" from the configuration, else
     /// $NODE_NAME, else the host name. See apostol/node.hpp.
@@ -541,6 +555,7 @@ private:
     int                      http_listen_fd_{-1};   // the listener registered in the loop
     bool                     http_stopping_{false}; // stop_http_server() has run
     bool                     stop_signalled_{false}; // stop_signal() has stopped the loop
+    bool                     terminating_{false};    // SIGTERM or SIGINT has come: terminating()
     // Connections of this process, for a stop: the loop's I/O callback owns
     // each one. Expired entries are swept as connections are accepted.
     std::vector<std::weak_ptr<HttpConnection>> http_conns_;
