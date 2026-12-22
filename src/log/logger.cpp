@@ -1,12 +1,15 @@
 #include "apostol/logger.hpp"
+#include "json_line.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <fmt/format.h>
+#include <poll.h>
 #include <stdexcept>
 #include <system_error>
 #include <sys/file.h>
@@ -66,6 +69,87 @@ LogLevel level_from_string(std::string_view name)
     throw std::invalid_argument(fmt::format("unknown log level: '{}'", name));
 }
 
+// ─── Format of stderr ────────────────────────────────────────────────────────
+
+static std::atomic<LogFormat> g_stderr_format{LogFormat::text};
+static char g_service[128] = {};
+
+void set_stderr_format(LogFormat format, std::string_view service) noexcept
+{
+    const auto n = std::min(service.size(), sizeof(g_service) - 1);
+    std::memcpy(g_service, service.data(), n);
+    g_service[n] = '\0';
+    g_stderr_format.store(format);
+}
+
+LogFormat stderr_format() noexcept
+{
+    return g_stderr_format.load(std::memory_order_relaxed);
+}
+
+std::string_view json_line::service() noexcept
+{
+    return g_service;
+}
+
+void json_line::write_whole(int fd, const char* data, std::size_t size) noexcept
+{
+    struct flock lock {};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    int rc;
+    while ((rc = ::fcntl(fd, F_SETLKW, &lock)) != 0 && errno == EINTR) {}
+
+    while (size > 0)
+    {
+        const ssize_t n = ::write(fd, data, size);
+        if (n > 0)
+        {
+            data += n;
+            size -= static_cast<std::size_t>(n);
+        }
+        else if (n < 0 && errno == EAGAIN)
+        {
+            // A descriptor somebody made non-blocking: half a line is no record.
+            struct pollfd p {fd, POLLOUT, 0};
+            ::poll(&p, 1, -1);
+        }
+        else if (n == 0 || errno != EINTR)
+            break;
+    }
+
+    if (rc == 0)
+    {
+        lock.l_type = F_UNLCK;
+        ::fcntl(fd, F_SETLK, &lock);
+    }
+}
+
+static void write_json(LogLevel level, std::string_view message)
+{
+    std::string line;
+    line.reserve(message.size() + 128);
+    json_line::record(line, level, static_cast<int>(::getpid()), json_line::service(), message);
+
+    // Loggers have a mutex each, and the record lock below is the process's:
+    // between its threads this one keeps the lines apart.
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    json_line::write_whole(STDERR_FILENO, line.data(), line.size());
+}
+
+void write_stderr(LogLevel level, std::string_view text)
+{
+    if (stderr_format() == LogFormat::text)
+    {
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return;
+    }
+    while (!text.empty() && text.back() == '\n')
+        text.remove_suffix(1);
+    write_json(level, text);
+}
+
 // ─── StderrTarget ────────────────────────────────────────────────────────────
 
 // ANSI color codes per level — mirrors v1 level_colors[].
@@ -105,6 +189,14 @@ void StderrTarget::write(LogLevel level, std::string_view message)
     {
         std::fprintf(stderr, "%.*s\n", static_cast<int>(message.size()), message.data());
     }
+}
+
+void StderrTarget::write_record(LogLevel level, std::string_view line, std::string_view message)
+{
+    if (stderr_format() == LogFormat::json)
+        write_json(level, message);
+    else
+        write(level, line);
 }
 
 // ─── FileTarget ──────────────────────────────────────────────────────────────
@@ -501,7 +593,7 @@ void Logger::log(LogLevel level, std::string_view message)
 
     std::lock_guard lock(mutex_);
     for (auto& target : targets_)
-        target->write(level, formatted);
+        target->write_record(level, formatted, message);
 }
 
 void Logger::flush()

@@ -390,6 +390,16 @@ target_compile_options(yaml_writer_test PRIVATE -Wall -Wextra -Wpedantic -Wno-un
 add_test(NAME yaml_writer COMMAND yaml_writer_test "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(yaml_writer PROPERTIES SKIP_RETURN_CODE 77)
 
+# json_log_test — stderr as JSON records (LOG_FORMAT=json); one case per test.
+add_executable(json_log_test json_log_test.cpp)
+target_link_libraries(json_log_test PRIVATE apostol)
+target_compile_options(json_log_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+foreach(case record text shared crash start)
+    add_test(NAME json_log_${case}
+             COMMAND json_log_test ${case} "${CMAKE_CURRENT_BINARY_DIR}/json_log_${case}.d")
+    set_tests_properties(json_log_${case} PROPERTIES TIMEOUT 60)
+endforeach()
+
 # file_logger_test — stream_logger() and file_logger() in a master, a worker,
 # the helper and a custom process: the configured path, reopened on SIGUSR1;
 # once more with a prefix relative to the working directory.

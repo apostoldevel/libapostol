@@ -86,6 +86,17 @@ Application::Application(std::string_view name) : name_(name), logger_(std::make
     logger_->add_target(std::make_unique<StderrTarget>());
     logger_->set_level(LogLevel::info);
 
+    // The format of stderr comes from the environment, not from the
+    // configuration: the lines written before that file is read — the ones
+    // that refuse it among them — are in the format too.
+    {
+        const char* env = std::getenv("LOG_FORMAT");
+        const std::string_view format = env ? env : "";
+        set_stderr_format(format == "json" ? LogFormat::json : LogFormat::text, name_);
+        if (!format.empty() && format != "json" && format != "text")
+            logger_->warn("LOG_FORMAT is '{}', neither json nor text: the log is text", format);
+    }
+
     // Every loop of the process — master, worker, helper, custom — reports
     // what it tolerated (EventLoop::modify_io) to the error log. The logger
     // lives as long as the Application; fork keeps the pointer valid.
@@ -109,6 +120,7 @@ void Application::set_info(std::string_view name,
     if (!name.empty())        { settings_.name    = name;    name_ = settings_.name; }
     if (!version.empty())     settings_.version     = version;
     if (!description.empty()) settings_.description = description;
+    set_stderr_format(stderr_format(), name_);
 }
 
 bool Application::module_enabled(std::string_view name, bool default_val) const
@@ -186,7 +198,7 @@ int Application::run(int argc, char* argv[])
     parse_args(argc, argv);
     if (!args_error_.empty())
     {
-        std::fprintf(stderr, "%s: %s (-h for help)\n", name_.c_str(), args_error_.c_str());
+        write_stderr(LogLevel::error, fmt::format("{}: {} (-h for help)\n", name_, args_error_));
         return 1;
     }
 
@@ -286,7 +298,7 @@ int Application::run(int argc, char* argv[])
         if (logger_)
             logger_->error("fatal: {}", e.what());
         else
-            std::fprintf(stderr, "fatal: %s\n", e.what());
+            write_stderr(LogLevel::error, fmt::format("fatal: {}\n", e.what()));
         return 1;
     }
     return exit_code_;
@@ -891,8 +903,8 @@ void Application::send_signal_to_running(std::string_view sig_name) const
 {
     if (!std::filesystem::exists(settings_.pid_file))
     {
-        std::fprintf(stderr, "apostol: PID file '%s' not found — is it running?\n",
-            settings_.pid_file.c_str());
+        write_stderr(LogLevel::error, fmt::format("apostol: PID file '{}' not found — is it running?\n",
+            settings_.pid_file.string()));
         return;
     }
 
@@ -901,7 +913,7 @@ void Application::send_signal_to_running(std::string_view sig_name) const
     f >> pid;
     if (pid <= 0)
     {
-        std::fprintf(stderr, "apostol: invalid PID in '%s'\n", settings_.pid_file.c_str());
+        write_stderr(LogLevel::error, fmt::format("apostol: invalid PID in '{}'\n", settings_.pid_file.string()));
         return;
     }
 
@@ -916,13 +928,14 @@ void Application::send_signal_to_running(std::string_view sig_name) const
         signum = SIGUSR1;
     else
     {
-        std::fprintf(stderr, "apostol: unknown signal '%s' (use: stop, quit, reload, reopen)\n",
-            std::string(sig_name).c_str());
+        write_stderr(LogLevel::error,
+            fmt::format("apostol: unknown signal '{}' (use: stop, quit, reload, reopen)\n", sig_name));
         return;
     }
 
     if (::kill(pid, signum) < 0)
-        std::fprintf(stderr, "apostol: kill(%d, %d): %s\n", pid, signum, std::strerror(errno));
+        write_stderr(LogLevel::error,
+            fmt::format("apostol: kill({}, {}): {}\n", pid, signum, std::strerror(errno)));
     else
         std::fprintf(stdout, "apostol: signal '%s' sent to pid %d\n",
             std::string(sig_name).c_str(), pid);
@@ -2619,7 +2632,8 @@ void Application::set_limit_nofile(std::uint32_t limit)
     if (::setrlimit(RLIMIT_NOFILE, &rl) == -1)
     {
         // logger may not be available in all contexts; use stderr fallback
-        std::fprintf(stderr, "setrlimit(RLIMIT_NOFILE, %u): %s\n", limit, std::strerror(errno));
+        write_stderr(LogLevel::error,
+                     fmt::format("setrlimit(RLIMIT_NOFILE, {}): {}\n", limit, std::strerror(errno)));
     }
 }
 

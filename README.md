@@ -253,6 +253,25 @@ lands depends on who reads the key: the master's own settings fail the start;
 a module flag is read when a worker starts, so the worker exits and the master
 respawns it with a backoff — the error line repeats until the variable is fixed.
 
+### The log on stderr as JSON
+
+`LOG_FORMAT=json` in the environment makes every line a process writes to stderr
+one JSON object — for a log collector that reads the container's output:
+
+```json
+{"time":"2026-01-31T09:15:02.417Z","level":"WARN","msg":"…","pid":17,"service":"my-app"}
+```
+
+`time` is ISO 8601 in UTC; `level` is `DEBUG`, `INFO` (info, notice), `WARN` or
+`ERROR` (error and above); `service` is the name of the application. Quotes and
+line breaks inside a message are escaped, a byte that is not UTF-8 becomes
+U+FFFD, and lines of several processes do not mix. The messages written before
+the configuration is read and the crash report are records as well; what glibc
+itself prints before it aborts is not. Unset, empty or `text` — lines of text, as
+before; any other value — text and a warning. The variable is read at the start
+only, SIGHUP does not change the format. Log files (`log.file`, `log.postgres`,
+…) are text in either case.
+
 ### One active copy per background role
 
 Two copies of an application on one database — two containers, two pods, a

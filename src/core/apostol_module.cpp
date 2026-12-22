@@ -2,6 +2,7 @@
 #include "apostol/debug_mask.hpp"
 #include "apostol/http_utils.hpp"
 #include "apostol/file_utils.hpp"
+#include "apostol/logger.hpp"
 #ifdef WITH_POSTGRESQL
 #include "apostol/pg_utils.hpp"
 #include "apostol/db_platform_response.hpp"
@@ -21,15 +22,12 @@ namespace apostol
 // Maximum bytes of body/response written to stderr — mirrors v1 MAX_ERROR_STR.
 static constexpr std::size_t k_debug_max = 2048;
 
-/// Write up to k_debug_max bytes of @p s to stderr; append "...\n" if truncated.
-static void debug_write(std::string_view s)
+/// Append up to k_debug_max bytes of @p s to @p out; "...\n" if truncated,
+/// a newline otherwise.
+static void debug_append(std::string& out, std::string_view s)
 {
-    if (s.size() <= k_debug_max) {
-        ::write(STDERR_FILENO, s.data(), s.size());
-    } else {
-        ::write(STDERR_FILENO, s.data(), k_debug_max);
-        ::write(STDERR_FILENO, "...\n", 4);
-    }
+    out.append(s.substr(0, k_debug_max));
+    out += s.size() <= k_debug_max ? "\n" : "...\n";
 }
 
 // Credentials are masked in the dump: see debug_mask.hpp.
@@ -41,30 +39,23 @@ using debug_mask::mask_path;
 /// Mirrors v1 DebugRequest(): dump [ip:port] [fd] + request-line, headers, body.
 static void debug_request(const HttpRequest& req)
 {
-    if (req.query.empty())
-        fprintf(stderr, "[%p] [%s:%d] [%d] Request:\n%s %s %s\n",
-                static_cast<const void*>(&req),
-                req.peer_ip.c_str(), req.peer_port, req.socket_fd,
-                req.method.c_str(), mask_path(req.path).c_str(), req.version.c_str());
-    else
-        fprintf(stderr, "[%p] [%s:%d] [%d] Request:\n%s %s?%s %s\n",
-                static_cast<const void*>(&req),
-                req.peer_ip.c_str(), req.peer_port, req.socket_fd,
-                req.method.c_str(), mask_path(req.path).c_str(), mask_form(req.query).c_str(),
-                req.version.c_str());
+    const auto target = req.query.empty()
+        ? mask_path(req.path)
+        : fmt::format("{}?{}", mask_path(req.path), mask_form(req.query));
+    auto out = fmt::format("[{}] [{}:{}] [{}] Request:\n{} {} {}\n",
+                           static_cast<const void*>(&req), req.peer_ip, req.peer_port, req.socket_fd,
+                           req.method, target, req.version);
 
     for (const auto& [k, v] : req.headers)
-        fprintf(stderr, "%s: %s\n", k.c_str(), mask_header(k, v).c_str());
+        out += fmt::format("{}: {}\n", k, mask_header(k, v));
 
     if (!req.body.empty()) {
-        const auto body = mask_body(req.body);
-        fputc('\n', stderr);
-        debug_write(body);
-        if (body.size() <= k_debug_max)
-            fputc('\n', stderr);
+        out += '\n';
+        debug_append(out, mask_body(req.body));
     }
 
-    fputc('\n', stderr);
+    out += '\n';
+    write_stderr(LogLevel::debug, out);
 }
 
 /// Mirrors v1 DebugReply(): dump [ip:port] [fd] + status-line, headers, body.
@@ -118,12 +109,10 @@ static void debug_response(const HttpRequest& req, const HttpResponse& resp)
         }
     }
 
-    fprintf(stderr, "[%p] [%s:%d] [%d] Response:\n",
-            static_cast<const void*>(&resp),
-            req.peer_ip.c_str(), req.peer_port, req.socket_fd);
-    debug_write(s);
-    if (s.size() <= k_debug_max)
-        fputc('\n', stderr);
+    auto out = fmt::format("[{}] [{}:{}] [{}] Response:\n",
+                           static_cast<const void*>(&resp), req.peer_ip, req.peer_port, req.socket_fd);
+    debug_append(out, s);
+    write_stderr(LogLevel::debug, out);
 }
 #endif // _DEBUG
 

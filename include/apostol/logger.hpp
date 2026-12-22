@@ -28,12 +28,38 @@ enum class LogLevel : int
 std::string_view level_name(LogLevel level) noexcept;
 LogLevel level_from_string(std::string_view name);
 
+// ─── Format of stderr ────────────────────────────────────────────────────────
+
+// How this process writes its log to stderr: lines of text, or one JSON object
+// a line — "time" (ISO 8601, UTC), "level" (DEBUG, INFO, WARN, ERROR), "msg",
+// "pid", "service". One setting for everything of the process that writes
+// there: every StderrTarget, the crash report, the messages before the
+// configuration is read. Log files stay text. Application sets it from the
+// environment variable LOG_FORMAT, with its own name as the service.
+enum class LogFormat
+{
+    text,
+    json
+};
+
+void set_stderr_format(LogFormat format, std::string_view service) noexcept;
+LogFormat stderr_format() noexcept;
+
+// A message to stderr past the loggers: as it stands in the text format, one
+// record without its trailing newlines in JSON.
+void write_stderr(LogLevel level, std::string_view text);
+
 // ─── Log targets ─────────────────────────────────────────────────────────────
 
 struct LogTarget
 {
     virtual ~LogTarget() = default;
     virtual void write(LogLevel level, std::string_view message) = 0;
+    // What Logger calls: line is the formatted line, message what was logged.
+    virtual void write_record(LogLevel level, std::string_view line, std::string_view /*message*/)
+    {
+        write(level, line);
+    }
     virtual void flush() {}
     virtual void reopen() {} // reopen file handles (called on SIGUSR1 / log rotation)
 };
@@ -42,6 +68,7 @@ struct StderrTarget : LogTarget
 {
     StderrTarget();
     void write(LogLevel level, std::string_view message) override;
+    void write_record(LogLevel level, std::string_view line, std::string_view message) override;
 private:
     bool is_tty_{false};
 };

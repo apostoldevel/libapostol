@@ -31,6 +31,8 @@
 //   what glibc, nginx, PostgreSQL, and most production daemons do.
 
 #include "apostol/crash_handler.hpp"
+#include "apostol/logger.hpp"
+#include "../log/json_line.hpp"
 
 #include <cxxabi.h>
 #include <execinfo.h>
@@ -42,6 +44,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
+#include <string_view>
+#include <typeinfo>
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -95,10 +100,85 @@ static void raw_write(int fd, const char* s) noexcept
     }
 }
 
-// printf-style write to two file descriptors (fd2 == -1 → skip).
+// A record's line, in a buffer that does not come from the heap. What does not
+// fit is dropped: err_write() cuts its text so that everything does.
+struct LineBuffer
+{
+    char        data[8192];
+    std::size_t size{0};
+
+    void append(const char* s, std::size_t n) noexcept
+    {
+        if (n > sizeof(data) - size)
+            n = sizeof(data) - size;
+        ::memcpy(data + size, s, n);
+        size += n;
+    }
+};
+
+// The report's text to stderr, in the format stderr has: as it stands, or one
+// JSON record a line, a longer line in several. Allocates nothing.
+static void err_write(std::string_view text) noexcept
+{
+    static constexpr std::size_t kMaxText = 1024; // six bytes each at most
+
+    if (stderr_format() == LogFormat::text)
+    {
+        while (!text.empty())
+        {
+            const ssize_t n = ::write(STDERR_FILENO, text.data(), text.size());
+            if (n <= 0) return;
+            text.remove_prefix(static_cast<std::size_t>(n));
+        }
+        return;
+    }
+
+    while (!text.empty())
+    {
+        auto line = text.substr(0, text.find('\n'));
+        text.remove_prefix(line.size() < text.size() ? line.size() + 1 : line.size());
+        while (!line.empty())
+        {
+            static LineBuffer buf;
+            buf.size = 0;
+            const auto part = line.substr(0, kMaxText);
+            json_line::record(buf, LogLevel::crit, static_cast<int>(::getpid()),
+                              json_line::service(), part);
+            json_line::write_whole(STDERR_FILENO, buf.data, buf.size);
+            line.remove_prefix(part.size());
+        }
+    }
+}
+
+// backtrace_symbols_fd() writes text to a descriptor: in JSON, to a pipe that
+// is read back, a frame at a time.
+static void err_symbols(void* const* frames, int n_frames) noexcept
+{
+    if (stderr_format() == LogFormat::text)
+    {
+        ::backtrace_symbols_fd(frames, n_frames, STDERR_FILENO);
+        return;
+    }
+
+    for (int i = 0; i < n_frames; ++i)
+    {
+        int fds[2];
+        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0)
+            return;
+        ::backtrace_symbols_fd(frames + i, 1, fds[1]);
+        ::close(fds[1]);
+        static char text[8192];
+        const ssize_t n = ::read(fds[0], text, sizeof(text));
+        ::close(fds[0]);
+        if (n > 0)
+            err_write({text, static_cast<std::size_t>(n)});
+    }
+}
+
+// printf-style write to stderr and a file descriptor (log_fd == -1 → skip).
 // NOT async-signal-safe, but used only in the crash handler (we exit after).
-[[gnu::format(printf, 3, 4)]]
-static void emit(int fd1, int fd2, const char* fmt, ...)
+[[gnu::format(printf, 2, 3)]]
+static void emit(int log_fd, const char* fmt, ...)
 {
     char buf[1024];
     va_list ap;
@@ -106,8 +186,8 @@ static void emit(int fd1, int fd2, const char* fmt, ...)
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    raw_write(fd1, buf);
-    if (fd2 >= 0) raw_write(fd2, buf);
+    err_write(buf);
+    if (log_fd >= 0) raw_write(log_fd, buf);
 }
 
 // ─── Symbol resolution ───────────────────────────────────────────────────────
@@ -304,18 +384,16 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
             log_fd = g_log_fd;
     }
 
-    int e = STDERR_FILENO;
-
     // ── Raw frames first ──────────────────────────────────────────────────────
     // Before the timestamp (localtime_r takes glibc's tz lock) and the signal's
     // name (strsignal goes through gettext and allocates under any locale but
     // C): nothing here allocates. backtrace_symbols_fd may still wait on the
     // loader's lock; the time limit above bounds that.
-    raw_write(e, "\n-----BEGIN CRASH REPORT-----\n");
+    err_write("\n-----BEGIN CRASH REPORT-----\n");
     if (log_fd >= 0) raw_write(log_fd, "\n-----BEGIN CRASH REPORT-----\n");
-    emit(e, log_fd, "Signal %d, pid %d, %s — raw backtrace (%d frames):\n",
+    emit(log_fd, "Signal %d, pid %d, %s — raw backtrace (%d frames):\n",
          signo, (int)::getpid(), proc_name, n_frames);
-    ::backtrace_symbols_fd(frames, n_frames, e);
+    err_symbols(frames, n_frames);
     if (log_fd >= 0)
         ::backtrace_symbols_fd(frames, n_frames, log_fd);
 
@@ -329,15 +407,15 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
     }
 
     // ── Header ────────────────────────────────────────────────────────────────
-    emit(e, log_fd, "\n%s | crit | %s (pid=%d)\n", ts, proc_name, (int)::getpid());
-    emit(e, log_fd, "Signal             : %d (%s)\n", signo, signal_name(signo));
-    emit(e, log_fd, "Fault address      : %p\n",      si->si_addr);
+    emit(log_fd, "\n%s | crit | %s (pid=%d)\n", ts, proc_name, (int)::getpid());
+    emit(log_fd, "Signal             : %d (%s)\n", signo, signal_name(signo));
+    emit(log_fd, "Fault address      : %p\n",      si->si_addr);
     if (ip)
-        emit(e, log_fd, "Instruction pointer: %p\n",  ip);
-    emit(e, log_fd, "Binary             : %s\n\n",    binary);
+        emit(log_fd, "Instruction pointer: %p\n",  ip);
+    emit(log_fd, "Binary             : %s\n\n",    binary);
 
     // ── Backtrace ─────────────────────────────────────────────────────────────
-    emit(e, log_fd, "Backtrace (%d frames):\n", n_frames);
+    emit(log_fd, "Backtrace (%d frames):\n", n_frames);
 
     char** bt_syms = ::backtrace_symbols(frames, n_frames);
 
@@ -351,9 +429,9 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
                                           location,  sizeof(location));
         if (resolved)
         {
-            emit(e, log_fd, "  #%02d  %s\n", i, func_name);
+            emit(log_fd, "  #%02d  %s\n", i, func_name);
             if (location[0])
-                emit(e, log_fd, "       %s\n", location);
+                emit(log_fd, "       %s\n", location);
         }
         else
         {
@@ -366,16 +444,16 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
                 if (extract_symbol(raw, mangled, sizeof(mangled)))
                 {
                     const char* dm = demangle(mangled, dm_buf, sizeof(dm_buf));
-                    emit(e, log_fd, "  #%02d  %s\n", i, dm);
+                    emit(log_fd, "  #%02d  %s\n", i, dm);
                 }
                 else
                 {
-                    emit(e, log_fd, "  #%02d  %s\n", i, raw);
+                    emit(log_fd, "  #%02d  %s\n", i, raw);
                 }
             }
             else
             {
-                emit(e, log_fd, "  #%02d  %p\n", i, frames[i]);
+                emit(log_fd, "  #%02d  %p\n", i, frames[i]);
             }
         }
     }
@@ -383,7 +461,7 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
     ::free(bt_syms);
 
     // ── Footer ────────────────────────────────────────────────────────────────
-    raw_write(e, "-----END CRASH REPORT-----\n");
+    err_write("-----END CRASH REPORT-----\n");
     if (log_fd >= 0)
     {
         raw_write(log_fd, "-----END CRASH REPORT-----\n");
@@ -397,6 +475,36 @@ static void crash_handler(int signo, siginfo_t* si, void* ctx)
     sa.sa_handler = SIG_DFL;
     ::sigaction(signo, &sa, nullptr);
     ::raise(signo);
+}
+
+// ─── Uncaught exceptions ─────────────────────────────────────────────────────
+
+// The runtime reports an exception nobody caught as text of its own; in JSON
+// this is that report. The abort() goes on to the crash report.
+[[noreturn]] static void json_terminate() noexcept
+{
+    if (std::exception_ptr eptr = std::current_exception())
+    {
+        char type[512];
+        const std::type_info* t = abi::__cxa_current_exception_type();
+        const char* name = t ? demangle(t->name(), nullptr, 0) : "?";
+        ::snprintf(type, sizeof(type), "%s", name);
+        try
+        {
+            std::rethrow_exception(eptr);
+        }
+        catch (const std::exception& e)
+        {
+            emit(-1, "terminate called after throwing an instance of '%s': %s\n", type, e.what());
+        }
+        catch (...)
+        {
+            emit(-1, "terminate called after throwing an instance of '%s'\n", type);
+        }
+    }
+    else
+        err_write("terminate called without an active exception\n");
+    ::abort();
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -441,6 +549,9 @@ void install_crash_handler(std::string_view log_file) noexcept
 {
     set_crash_log_path(log_file);
     setup_crash_altstack();
+
+    if (stderr_format() == LogFormat::json)
+        std::set_terminate(json_terminate);
 
     // Load now what the handler's first backtrace() and localtime_r() would
     // load then — by dlopen and malloc, under a lock the crash may hold.
