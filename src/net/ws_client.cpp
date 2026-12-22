@@ -149,6 +149,7 @@ void WsClient::connect(std::string_view url,
 
     protocols_ = protocols;
     extra_headers_ = headers;
+    cancel_reconnect_timer();   // this connection takes the place of the scheduled one
     do_connect();
 }
 
@@ -186,13 +187,17 @@ void WsClient::do_connect()
 
         cancel_ping_timer();
 
-        if (auto_reconnect_ &&
-            (state_ == WsClientState::Connected || state_ == WsClientState::Error))
+        // Connecting and Upgrading too: the server may accept the connection
+        // and end it before it answers the upgrade.
+        if (auto_reconnect_ && (state_ == WsClientState::Connected ||
+                                state_ == WsClientState::Connecting ||
+                                state_ == WsClientState::Upgrading ||
+                                state_ == WsClientState::Error))
         {
-            // Notify caller before reconnecting so they can log the reason
-            if (on_close_) on_close_(1006, "connection lost");
+            // State and timer first, the handler last: it may call the client.
             state_ = WsClientState::Reconnecting;
             start_reconnect_timer();
+            if (on_close_) on_close_(1006, "connection lost");
         } else {
             state_ = WsClientState::Closed;
             if (on_close_) on_close_(1006, "connection lost");
@@ -220,10 +225,10 @@ void WsClient::do_connect()
                                 state_ == WsClientState::Connecting ||
                                 state_ == WsClientState::Upgrading))
         {
-            // Notify caller before reconnecting so they can log the reason
-            if (on_error_) on_error_(err);
+            // State and timer first, the handler last: it may call the client.
             state_ = WsClientState::Reconnecting;
             start_reconnect_timer();
+            if (on_error_) on_error_(err);
         } else {
             enter_error(err);
         }
@@ -522,6 +527,20 @@ void WsClient::send(const WsMessage& message, ResponseHandler on_response,
 
 void WsClient::close(uint16_t code, std::string_view reason)
 {
+    if (state_ == WsClientState::Reconnecting) {
+        // Between connections: only the scheduled reconnect is left to end.
+        cancel_reconnect_timer();
+        reconnect_delay_ = std::chrono::seconds(1);
+        state_ = WsClientState::Closed;
+        return;
+    }
+    if (state_ == WsClientState::Connecting || state_ == WsClientState::Upgrading) {
+        // No WebSocket connection yet, so no Close frame to exchange.
+        drop_tcp();
+        reconnect_delay_ = std::chrono::seconds(1);
+        finish_close(1006, "closed before the handshake completed");
+        return;
+    }
     if (state_ != WsClientState::Connected) return;
 
     state_ = WsClientState::Closing;

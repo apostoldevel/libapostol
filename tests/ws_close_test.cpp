@@ -18,7 +18,17 @@
 //   6. with auto-reconnect on, a server that sends Close 1001 and then resets
 //      the connection (the client's echo of the Close lands on a socket the
 //      server has already released): the socket error that follows the Close
-//      leaves the scheduled reconnect in place, and the client dials again.
+//      leaves the scheduled reconnect in place, and the client dials again;
+//   7. with auto-reconnect on, a server that ends the connection before its
+//      answer to the upgrade (or in the middle of it): on_close(1006) once per
+//      connection, one new connection per close, the pause growing from one to
+//      the next, and the client connects when the server answers;
+//   8. the same end with auto-reconnect off: on_close(1006) once, Closed, no
+//      new connection;
+//   9. close() while the server keeps the upgrade unanswered: on_close(1006)
+//      once, Closed, no new connection even with auto-reconnect on;
+//  10. close() while a reconnect is scheduled (here from the on_close that
+//      reports the lost connection): Closed, no new connection, no second call.
 //
 // Usage: ws_close_test (exit 77 — skipped — without a loopback listener)
 
@@ -28,6 +38,7 @@
 
 #include <signal.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -201,6 +212,84 @@ ReconnectResult close_then_reset(int wait_ms)
     return r;
 }
 
+struct HandshakeResult
+{
+    int                      connects{0};
+    std::vector<uint16_t>    closes;
+    std::vector<std::string> errors;
+    int                      accepted{0};
+    std::vector<long>        at_ms;   // when each upgrade request arrived
+    WsClientState            state{WsClientState::Idle};
+};
+
+enum class App { waits, closes_in_handshake, closes_in_on_close };
+
+// The first `drops` connections end (FIN, no reset: the request has been read)
+// without a full answer to the upgrade; the later ones are answered and held.
+// Watch the client for `wait_ms`, or until it connects.
+HandshakeResult end_in_handshake(int drops, bool auto_reconnect, App app, int wait_ms)
+{
+    std::array<std::atomic<long>, 8> at{};
+    std::atomic<int>                 requests{0};
+    const auto                       t0 = std::chrono::steady_clock::now();
+    Server srv([&, drops, app](Conn& c, int index) {
+        if (index >= drops) {
+            if (ws_handshake(c)) {
+                std::string b;
+                while (!c.stopping() && c.read(b, 200) != Rd::eof) {}
+            }
+            return;
+        }
+        std::string req;
+        if (!read_until(c, req, "\r\n\r\n"))
+            return;
+        if (index < static_cast<int>(at.size()))
+            at[index] = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+        ++requests;
+        if (app == App::closes_in_handshake)
+            c.wait(POLLIN, 500);   // unanswered until the client goes, or 500 ms
+        else if (index % 2 == 1)
+            c.write("HTTP/1.1 101 Switching");
+        c.close_now();
+    });
+
+    EventLoop       loop;
+    WsClient        client(loop);
+    HandshakeResult r;
+    client.auto_reconnect(auto_reconnect);
+    client.on_connect([&] { ++r.connects; });
+    client.on_close([&](uint16_t code, std::string_view) {
+        r.closes.push_back(code);
+        if (app == App::closes_in_on_close && r.closes.size() < 10)
+            client.close();
+    });
+    client.on_error([&](std::string_view e) { r.errors.emplace_back(e); });
+    client.connect(url_of(srv));
+    if (app == App::closes_in_handshake) {
+        run_until(loop, [&] { return requests.load() > 0; }, 2000);
+        client.close();
+    }
+    run_until(loop, [&] { return r.connects > 0; }, wait_ms);
+    r.state    = client.state();
+    r.accepted = srv.accepted();
+    for (int i = 0; i < std::min(requests.load(), static_cast<int>(at.size())); ++i)
+        r.at_ms.push_back(at[i]);
+    return r;
+}
+
+std::string describe(const HandshakeResult& r)
+{
+    std::string s = "connects " + std::to_string(r.connects) + ", connections " + std::to_string(r.accepted)
+                  + ", state " + std::to_string(static_cast<int>(r.state)) + ", on_close";
+    for (auto c : r.closes)
+        s += " " + std::to_string(c);
+    s += ", on_error " + std::to_string(r.errors.size()) + ", requests at";
+    for (auto t : r.at_ms)
+        s += " " + std::to_string(t);
+    return s + " ms";
+}
+
 } // namespace
 
 int main()
@@ -251,6 +340,36 @@ int main()
               "Close 1001 then reset: the client dialled again, connects " + std::to_string(r.connects)
                   + ", connections " + std::to_string(r.accepted) + ", errors " + std::to_string(r.errors.size())
                   + (r.errors.empty() ? std::string() : " ('" + r.errors[0] + "')"));
+    }
+
+    {
+        const auto r = end_in_handshake(3, true, App::waits, 10000);
+        check(r.connects == 1 && r.accepted == 4 && r.state == WsClientState::Connected,
+              "ended in the handshake: one new connection per close, then connected; " + describe(r));
+        check(r.closes == std::vector<uint16_t>(3, 1006) && r.errors.empty(),
+              "ended in the handshake: on_close(1006) once per connection; " + describe(r));
+        // Pauses of 1 s and 2 s between the first three requests.
+        check(r.at_ms.size() == 3 && r.at_ms[1] - r.at_ms[0] >= 900 && r.at_ms[1] - r.at_ms[0] < 1800
+                  && r.at_ms[2] - r.at_ms[1] >= 1900,
+              "ended in the handshake: the pause grows; " + describe(r));
+    }
+    {
+        const auto r = end_in_handshake(8, false, App::waits, 1500);
+        check(r.closes == std::vector<uint16_t>(1, 1006) && r.errors.empty() && r.accepted == 1
+                  && r.state == WsClientState::Closed,
+              "ended in the handshake, auto-reconnect off: on_close(1006) once, Closed; " + describe(r));
+    }
+    {
+        const auto r = end_in_handshake(8, true, App::closes_in_handshake, 2000);
+        check(r.closes == std::vector<uint16_t>(1, 1006) && r.errors.empty() && r.accepted == 1
+                  && r.state == WsClientState::Closed,
+              "close() in the handshake: on_close(1006) once, Closed, no new connection; " + describe(r));
+    }
+    {
+        const auto r = end_in_handshake(8, true, App::closes_in_on_close, 2000);
+        check(r.closes == std::vector<uint16_t>(1, 1006) && r.errors.empty() && r.accepted == 1
+                  && r.state == WsClientState::Closed,
+              "close() with a reconnect scheduled: Closed, no new connection, no second on_close; " + describe(r));
     }
 
     std::printf("ws_close_test: %s\n", g_failed == 0 ? "PASS" : "FAIL");

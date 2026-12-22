@@ -98,6 +98,9 @@ public:
     /// Send a Close frame and wait for the server's. on_close fires once:
     /// with the server's code when its Close comes, or with 1006 when the
     /// connection ends without it or nothing comes within the close timeout.
+    /// Before the opening handshake completes the connection is dropped and
+    /// on_close(1006) fires at once. While a reconnect is scheduled, it is
+    /// cancelled and on_close does not fire. No reconnect follows a close().
     void close(uint16_t code = 1000, std::string_view reason = {});
     void set_close_timeout(std::chrono::milliseconds ms) { close_timeout_ = ms; }
     void reconnect();
