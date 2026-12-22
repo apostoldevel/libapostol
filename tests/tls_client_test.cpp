@@ -12,7 +12,9 @@
 //   3. HttpProxy to a TLS upstream verifies by default (an upstream whose
 //      certificate is not trusted fails the forward: connect failure, 502 when
 //      no failure handler is given) and set_tls(true, false) lifts the check;
-//      a trusted upstream answers 200 either way.
+//      a trusted upstream answers 200 either way;
+//   4. a client closed in the middle of its TLS handshake leaves another TLS
+//      connection of the same loop working.
 //
 // Usage: tls_client_test (exit 77 — skipped — without a loopback listener, or
 // where "localhost" does not resolve to 127.0.0.1 first)
@@ -198,6 +200,57 @@ void test_starttls_per_connection()
     check(buf == "plain-hello\r\n", "STARTTLS: the next connection's data arrives as text, got '" + buf + "'");
 }
 
+// One client closed while its peer is silent in the TLS handshake; another, on
+// the same loop, established before that and used after it.
+void test_close_in_handshake()
+{
+    const Identity id("IP:127.0.0.1");
+    const Trust    trust(id.pem());
+    Server         echo([&id](Conn& c, int) {
+        if (!c.start_tls(id.ctx()))
+            return;
+        std::string b;
+        while (!c.stopping()) {
+            const Rd r = c.read(b, 100);
+            if (r == Rd::eof)
+                return;
+            if (r == Rd::data)
+                c.write(b);
+            b.clear();
+        }
+    });
+    Server         silent([](Conn& c, int) {
+        std::string b;
+        while (!c.stopping() && c.read(b, 100) != Rd::eof) {}
+    });
+
+    EventLoop   loop;
+    TcpClient   good(loop);
+    bool        connected = false;
+    std::string got;
+    std::string error;
+    good.enable_tls(true);
+    good.on_connect([&] { connected = true; });
+    good.on_data([&](const char* d, std::size_t n) { got.append(d, n); });
+    good.on_error([&](std::string_view e) { error = std::string(e); });
+    good.connect("127.0.0.1", echo.port());
+    run_until(loop, [&] { return connected || !error.empty(); }, 3000);
+    check(connected, "handshake closed midway: the other client is connected first, error '" + error + "'");
+
+    TcpClient half(loop);
+    half.enable_tls(true);
+    half.connect("127.0.0.1", silent.port());
+    check(run_until(loop, [&] { return half.state() == TcpClientState::TlsHandshake; }, 3000),
+          "handshake closed midway: the client to close is in its handshake");
+    settle(loop, 50);
+    good.send("ping");
+    half.close();
+    run_until(loop, [&] { return got == "ping" || !error.empty(); }, 3000);
+    settle(loop, 100);
+    check(got == "ping" && error.empty() && good.connected(),
+          "handshake closed midway: the other client exchanges data and stays, got '" + got + "', error '" + error + "'");
+}
+
 // ─── HttpProxy to a TLS upstream ─────────────────────────────────────────────
 
 struct Fwd
@@ -295,6 +348,7 @@ int main()
 
     test_host_name();
     test_starttls_per_connection();
+    test_close_in_handshake();
     test_proxy_tls();
 
     std::printf("tls_client_test: %s\n", g_failed == 0 ? "PASS" : "FAIL");

@@ -115,7 +115,9 @@ std::string WsClient::generate_id()
 WsClient::WsClient(EventLoop& loop)
     : loop_(loop)
     , tcp_(loop)
-{}
+{
+    bind_tcp();
+}
 
 WsClient::~WsClient()
 {
@@ -128,6 +130,7 @@ void WsClient::connect(std::string_view url,
                         const std::vector<std::string>& protocols,
                         const std::vector<std::pair<std::string, std::string>>& headers)
 {
+    ++calls_;
     if (state_ != WsClientState::Idle && state_ != WsClientState::Closed &&
         state_ != WsClientState::Error && state_ != WsClientState::Reconnecting)
     {
@@ -155,6 +158,10 @@ void WsClient::connect(std::string_view url,
 
 void WsClient::do_connect()
 {
+    // The previous connection may still be open: a server that sent its Close
+    // and left the TCP connection to us.
+    drop_tcp();
+
     state_ = WsClientState::Connecting;
     upgrading_ = false;
     pong_pending_ = false;
@@ -166,6 +173,16 @@ void WsClient::do_connect()
         tcp_.enable_tls(tls_verify_);
 #endif
 
+    // One deadline for the whole opening: TCP, TLS and the upgrade answer.
+    start_deadline(handshake_timeout_, [this] {
+        fail_connection("opening handshake timeout");
+    });
+
+    tcp_.connect(url_.host, url_.port);
+}
+
+void WsClient::bind_tcp()
+{
     tcp_.on_connect([this] {
         send_upgrade_request();
     });
@@ -177,6 +194,9 @@ void WsClient::do_connect()
     tcp_.on_close([this] {
         if (dropping_)
             return;
+
+        cancel_deadline();
+
         if (state_ == WsClientState::Closing) {
             // Our Close went out; the connection ended before the server's.
             finish_close(1006, "connection closed");
@@ -188,31 +208,25 @@ void WsClient::do_connect()
         cancel_ping_timer();
 
         // Connecting and Upgrading too: the server may accept the connection
-        // and end it before it answers the upgrade.
-        if (auto_reconnect_ && (state_ == WsClientState::Connected ||
-                                state_ == WsClientState::Connecting ||
-                                state_ == WsClientState::Upgrading ||
-                                state_ == WsClientState::Error))
-        {
-            // State and timer first, the handler last: it may call the client.
+        // and end it before it answers the upgrade. State and timer first, the
+        // handler last: it may call the client, or destroy it.
+        if (auto_reconnect_) {
             state_ = WsClientState::Reconnecting;
             start_reconnect_timer();
-            if (on_close_) on_close_(1006, "connection lost");
         } else {
             state_ = WsClientState::Closed;
-            if (on_close_) on_close_(1006, "connection lost");
         }
+        report_close(1006, "connection lost");
     });
 
     tcp_.on_error([this](std::string_view err) {
-        // A reconnect is already scheduled: the error belongs to the connection
-        // that has ended (a reset after the server's Close frame, when our echo
-        // reaches a socket the server has released). Keep the timer, as the
-        // end of stream does in on_close.
-        if (state_ == WsClientState::Reconnecting)
+        // The end of this connection is known already (a reset after the
+        // server's Close frame, when our echo reaches a socket the server has
+        // released): nothing to report, and a scheduled reconnect stays.
+        if (state_ == WsClientState::Reconnecting || state_ == WsClientState::Closed) {
+            cancel_deadline();
             return;
-
-        cancel_ping_timer();
+        }
 
         if (state_ == WsClientState::Closing) {
             // Our Close went out; the connection failed before the server's
@@ -221,20 +235,8 @@ void WsClient::do_connect()
             return;
         }
 
-        if (auto_reconnect_ && (state_ == WsClientState::Connected ||
-                                state_ == WsClientState::Connecting ||
-                                state_ == WsClientState::Upgrading))
-        {
-            // State and timer first, the handler last: it may call the client.
-            state_ = WsClientState::Reconnecting;
-            start_reconnect_timer();
-            if (on_error_) on_error_(err);
-        } else {
-            enter_error(err);
-        }
+        fail_connection(err);
     });
-
-    tcp_.connect(url_.host, url_.port);
 }
 
 // ── Upgrade handshake ────────────────────────────────────────────────────────
@@ -343,41 +345,60 @@ void WsClient::on_tcp_data(const char* data, std::size_t len)
             return;
         }
 
-        on_upgrade_complete();
-
-        // Feed leftover bytes (WS frames that arrived with the 101)
-        std::size_t ws_start = end + 4;
-        if (ws_start < upgrade_buf_.size())
-            ws_parser_.feed(upgrade_buf_.data() + ws_start,
-                            upgrade_buf_.size() - ws_start);
-
+        // WS frames that arrived with the 101
+        const std::string rest = upgrade_buf_.substr(end + 4);
         upgrade_buf_.clear();
+
+        const std::weak_ptr<int> alive = alive_;
+        on_upgrade_complete();
+        if (!alive.expired())   // on_connect may have destroyed the client
+            feed_frames(rest.data(), rest.size());
         return;
     }
 
-    if (state_ == WsClientState::Connected || state_ == WsClientState::Closing)
-        ws_parser_.feed(data, len);
+    feed_frames(data, len);
+}
+
+void WsClient::feed_frames(const char* data, std::size_t len)
+{
+    if (len == 0 || (state_ != WsClientState::Connected && state_ != WsClientState::Closing))
+        return;
+
+    // Held here: a handler of a frame may destroy the client while the parser
+    // still has the rest of the bytes to go through.
+    const auto parser = ws_parser_;
+    parser->feed(data, len);
 }
 
 void WsClient::on_upgrade_complete()
 {
+    cancel_deadline();
     upgrading_ = false;
     state_ = WsClientState::Connected;
     reconnect_delay_ = std::chrono::seconds(1);  // reset backoff
 
-    ws_parser_ = WsParser{};
-    ws_parser_.set_handler([this](uint8_t opcode, std::string payload) {
-        on_ws_message(opcode, std::move(payload));
+    ws_parser_ = std::make_shared<WsParser>();
+    ws_parser_->set_handler([this, alive = std::weak_ptr<int>(alive_)](uint8_t opcode, std::string payload) {
+        if (!alive.expired())
+            on_ws_message(opcode, std::move(payload));
     });
 
     start_ping_timer();
-    if (on_connect_) on_connect_();
+    if (on_connect_) {
+        const auto on_connect = on_connect_;
+        on_connect();
+    }
 }
 
 // ── WebSocket message handling ───────────────────────────────────────────────
 
 void WsClient::on_ws_message(uint8_t opcode, std::string payload)
 {
+    // Frames behind the server's Close, or behind one whose handler ended the
+    // connection, belong to nobody.
+    if (state_ != WsClientState::Connected && state_ != WsClientState::Closing)
+        return;
+
     switch (opcode) {
     case WS_OP_TEXT:
         handle_text_message(std::move(payload));
@@ -451,27 +472,34 @@ void WsClient::handle_close_frame(std::string_view payload)
         reason = payload.substr(2);
     }
 
-    bool we_initiated = (state_ == WsClientState::Closing);
-    cancel_close_timer();
+    const bool we_initiated = (state_ == WsClientState::Closing);
+    cancel_ping_timer();
 
-    // If server initiated, echo close frame
-    if (!we_initiated) {
+    // State and timers first, the handler last: it may call the client (a
+    // close() there cancels the reconnect), or destroy it.
+    // Auto-reconnect only if the server initiated the close.
+    if (auto_reconnect_ && !we_initiated) {
+        state_ = WsClientState::Reconnecting;
+        start_reconnect_timer();
+    } else {
+        state_ = WsClientState::Closed;
+    }
+
+    // The server ends the TCP connection (RFC 6455 §7.1.1); one that does not
+    // is cut after the close timeout.
+    start_deadline(close_timeout_, [this] { drop_tcp(); });
+
+    if (we_initiated) {
+        drop_requests();
+    } else {
+        // Echo the close frame.
         std::string close_payload;
         close_payload.push_back(static_cast<char>(code >> 8));
         close_payload.push_back(static_cast<char>(code & 0xFF));
         tcp_.send(ws_build_client_frame(WS_OP_CLOSE, close_payload));
     }
 
-    cancel_ping_timer();
-    state_ = WsClientState::Closed;
-
-    if (on_close_) on_close_(code, reason);
-
-    // Auto-reconnect only if server initiated close
-    if (auto_reconnect_ && !we_initiated) {
-        state_ = WsClientState::Reconnecting;
-        start_reconnect_timer();
-    }
+    report_close(code, reason);
 }
 
 // ── Sending ──────────────────────────────────────────────────────────────────
@@ -511,8 +539,7 @@ void WsClient::send(const WsMessage& message, ResponseHandler on_response,
                 auto it = pending_responses_.find(id);
                 if (it != pending_responses_.end()) {
                     pending_responses_.erase(it);
-                    if (on_error_)
-                        on_error_(fmt::format("response timeout for {}", id));
+                    report_error(fmt::format("response timeout for {}", id));
                 }
             }, false);
 
@@ -527,11 +554,15 @@ void WsClient::send(const WsMessage& message, ResponseHandler on_response,
 
 void WsClient::close(uint16_t code, std::string_view reason)
 {
+    ++calls_;
     if (state_ == WsClientState::Reconnecting) {
-        // Between connections: only the scheduled reconnect is left to end.
+        // Between connections: the scheduled reconnect is left to end, and the
+        // TCP connection of a server that sent its Close — by the deadline that
+        // runs for it since then, so that our echo still goes out.
         cancel_reconnect_timer();
         reconnect_delay_ = std::chrono::seconds(1);
         state_ = WsClientState::Closed;
+        drop_requests();
         return;
     }
     if (state_ == WsClientState::Connecting || state_ == WsClientState::Upgrading) {
@@ -541,46 +572,62 @@ void WsClient::close(uint16_t code, std::string_view reason)
         finish_close(1006, "closed before the handshake completed");
         return;
     }
+    if (state_ == WsClientState::Closed || state_ == WsClientState::Error) {
+        drop_requests();   // the connection is gone; so is the wait for answers
+        return;
+    }
     if (state_ != WsClientState::Connected) return;
 
     state_ = WsClientState::Closing;
     cancel_ping_timer();
 
+    // A server that never answers the Close would leave the client in
+    // Closing for good: the deadline ends the wait with 1006.
+    start_deadline(close_timeout_, [this] {
+        drop_tcp();
+        finish_close(1006, "close timeout");
+    });
+
+    // Last: a send that fails at once ends the close here, by on_close.
     std::string payload;
     payload.push_back(static_cast<char>(code >> 8));
     payload.push_back(static_cast<char>(code & 0xFF));
     payload.append(reason.data(), reason.size());
     tcp_.send(ws_build_client_frame(WS_OP_CLOSE, payload));
-
-    // A server that never answers the Close would leave the client in
-    // Closing for good: the timer ends the wait with 1006.
-    cancel_close_timer();
-    if (close_timeout_.count() > 0)
-        close_timer_ = loop_.add_timer(close_timeout_, [this] {
-            close_timer_ = EventLoop::kInvalidTimer;
-            if (state_ != WsClientState::Closing) return;
-            drop_tcp();
-            finish_close(1006, "close timeout");
-        }, false);
 }
 
 void WsClient::finish_close(uint16_t code, std::string_view reason)
 {
-    cancel_close_timer();
+    cancel_deadline();
     state_ = WsClientState::Closed;
-    if (on_close_) on_close_(code, reason);
+    drop_requests();
+    report_close(code, reason);
 }
 
-void WsClient::cancel_close_timer()
+// The one deadline of the phase the connection is in: the opening handshake,
+// the wait for the server's Close, the wait for the server to end TCP. A zero
+// timeout sets none.
+void WsClient::start_deadline(std::chrono::milliseconds ms, std::function<void()> on_expiry)
 {
-    if (close_timer_ != EventLoop::kInvalidTimer) {
-        loop_.cancel_timer(close_timer_);
-        close_timer_ = EventLoop::kInvalidTimer;
+    cancel_deadline();
+    if (ms.count() <= 0) return;
+    deadline_timer_ = loop_.add_timer(ms, [this, on_expiry = std::move(on_expiry)] {
+        deadline_timer_ = EventLoop::kInvalidTimer;
+        on_expiry();
+    }, false);
+}
+
+void WsClient::cancel_deadline()
+{
+    if (deadline_timer_ != EventLoop::kInvalidTimer) {
+        loop_.cancel_timer(deadline_timer_);
+        deadline_timer_ = EventLoop::kInvalidTimer;
     }
 }
 
 void WsClient::reconnect()
 {
+    ++calls_;
     if (state_ == WsClientState::Reconnecting)
         return;
 
@@ -591,6 +638,7 @@ void WsClient::reconnect()
     }
 
     cancel_ping_timer();
+    cancel_deadline();
     state_ = WsClientState::Reconnecting;
     reconnect_delay_ = std::chrono::seconds(1);
     tcp_.close();
@@ -639,16 +687,7 @@ void WsClient::start_ping_timer()
             if (pong_pending_) {
                 ++pong_miss_count_;
                 if (pong_miss_count_ >= 2) {
-                    // Pong timeout — force reconnect instead of entering
-                    // dead Error state (tcp_.on_close won't reconnect from Error).
-                    cancel_ping_timer();
-                    if (auto_reconnect_) {
-                        state_ = WsClientState::Reconnecting;
-                        tcp_.close();
-                        start_reconnect_timer();
-                    } else {
-                        fail_connection("pong timeout");
-                    }
+                    fail_connection("pong timeout");
                     return;
                 }
             } else {
@@ -699,12 +738,16 @@ void WsClient::do_reconnect()
 {
     on_before_reconnect();
 
-    // Clear pending responses (cannot survive reconnect)
+    drop_requests();   // cannot survive a reconnect
+
+    do_connect();
+}
+
+void WsClient::drop_requests()
+{
     for (auto& [id, pending] : pending_responses_)
         loop_.cancel_timer(pending.timer);
     pending_responses_.clear();
-
-    do_connect();
 }
 
 // ── Error / cleanup ──────────────────────────────────────────────────────────
@@ -718,22 +761,51 @@ void WsClient::drop_tcp()
     dropping_ = false;
 }
 
-// A failure of the WebSocket protocol on a live TCP connection (a refused or
-// broken upgrade, a peer gone silent). The connection goes with it, or it
-// would stay open and refuse the next connect(); with auto-reconnect on, the
-// client dials again after the backoff, as it does after a TCP error.
+// The connection failed: a socket error, a refused, broken or unanswered
+// upgrade, a peer gone silent. The TCP connection goes with it, or it would
+// stay open and refuse the next connect(); with auto-reconnect on, the client
+// dials again after the backoff. on_error says why; the end of a connection
+// that was established is reported to on_close as well.
 void WsClient::fail_connection(std::string_view msg)
 {
+    const bool was_connected = (state_ == WsClientState::Connected);
     cancel_ping_timer();
+    cancel_deadline();
     drop_tcp();
+
+    // State and timer first, the handlers last: they may call the client, or
+    // destroy it.
     if (auto_reconnect_ && !url_.host.empty()) {
-        // State and timer first, the handler last: it may destroy the client.
         state_ = WsClientState::Reconnecting;
         start_reconnect_timer();
-        if (on_error_) on_error_(msg);
-        return;
+    } else {
+        cancel_reconnect_timer();
+        state_ = WsClientState::Error;
     }
-    enter_error(msg);
+
+    const auto               calls = calls_;
+    const std::weak_ptr<int> alive = alive_;
+    report_error(msg);
+    // An on_error that closed the client or dialled again has moved on.
+    if (was_connected && !alive.expired() && calls_ == calls)
+        report_close(1006, msg);
+}
+
+// From a copy, as in TcpClient: the handler may destroy the client.
+void WsClient::report_error(std::string_view msg)
+{
+    if (on_error_) {
+        const auto on_error = on_error_;
+        on_error(msg);
+    }
+}
+
+void WsClient::report_close(uint16_t code, std::string_view reason)
+{
+    if (on_close_) {
+        const auto on_close = on_close_;
+        on_close(code, reason);
+    }
 }
 
 void WsClient::enter_error(std::string_view msg)
@@ -741,18 +813,15 @@ void WsClient::enter_error(std::string_view msg)
     cancel_ping_timer();
     cancel_reconnect_timer();
     state_ = WsClientState::Error;
-    if (on_error_) on_error_(msg);
+    report_error(msg);
 }
 
 void WsClient::cleanup()
 {
     cancel_ping_timer();
     cancel_reconnect_timer();
-    cancel_close_timer();
-
-    for (auto& [id, pending] : pending_responses_)
-        loop_.cancel_timer(pending.timer);
-    pending_responses_.clear();
+    cancel_deadline();
+    WsClient::drop_requests();   // called by the destructor: this class's own
 }
 
 } // namespace apostol

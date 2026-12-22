@@ -52,7 +52,7 @@ public:
     void on_unmatched(MessageHandler cb) { on_unmatched_ = std::move(cb); }
 
 protected:
-    void on_before_reconnect() override;
+    void drop_requests() override;
 
 private:
     void dispatch(uint8_t opcode, std::string payload);

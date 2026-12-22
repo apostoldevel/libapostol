@@ -306,6 +306,16 @@ target_compile_options(ws_close_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unuse
 add_test(NAME ws_close COMMAND ws_close_test)
 set_tests_properties(ws_close PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
+# ws_lost_test — a lost connection is reported and dialled again: a reset, a
+# silent server, no pong, a Close whose TCP connection stays; one case per test.
+add_executable(ws_lost_test ws_lost_test.cpp)
+target_link_libraries(ws_lost_test PRIVATE apostol)
+target_compile_options(ws_lost_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+foreach(case reset silent pong destroy handler linger requests)
+    add_test(NAME ws_lost_${case} COMMAND ws_lost_test ${case})
+    set_tests_properties(ws_lost_${case} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+endforeach()
+
 # ws_message_client_test — WsMessageClient links with WsMessage (one
 # definition of to_json/from_json); an unanswered request is reported.
 add_executable(ws_message_client_test ws_message_client_test.cpp)

@@ -380,8 +380,12 @@ void TcpClient::cleanup()
     if (fd_ >= 0) {
 #ifdef WITH_SSL
         if (ssl_) {
-            ::SSL_shutdown(ssl_.get());
+            // close_notify only after a completed handshake: before it,
+            // SSL_shutdown() fails and leaves an error in the thread's queue.
+            if (::SSL_is_init_finished(ssl_.get()))
+                ::SSL_shutdown(ssl_.get());
             ssl_.reset();
+            ::ERR_clear_error();
         }
 #endif
         if (io_registered_) {
@@ -514,6 +518,10 @@ void TcpClient::do_tls_handshake()
         }
     }
 
+    // The error queue is the thread's, shared by every TLS connection of the
+    // loop, and SSL_get_error() reads it: emptied before each operation, it
+    // tells about this one only.
+    ::ERR_clear_error();
     int rc = ::SSL_connect(ssl_.get());
     if (rc == 1) {
         // Handshake complete
@@ -541,6 +549,7 @@ void TcpClient::do_tls_handshake()
 
 ssize_t TcpClient::ssl_read(void* buf, size_t len)
 {
+    ::ERR_clear_error();   // as in do_tls_handshake()
     int n = ::SSL_read(ssl_.get(), buf, static_cast<int>(len));
     if (n > 0)
         return n;
@@ -559,6 +568,7 @@ ssize_t TcpClient::ssl_read(void* buf, size_t len)
 
 ssize_t TcpClient::ssl_write(const void* buf, size_t len)
 {
+    ::ERR_clear_error();   // as in do_tls_handshake()
     errno = 0;
     int n = ::SSL_write(ssl_.get(), buf, static_cast<int>(len));
     if (n > 0)

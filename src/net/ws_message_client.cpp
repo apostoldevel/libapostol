@@ -24,9 +24,10 @@ WsMessageClient::~WsMessageClient()
     cancel_pending_timers();
 }
 
-void WsMessageClient::on_before_reconnect()
+void WsMessageClient::drop_requests()
 {
     cancel_pending_timers();
+    WsClient::drop_requests();
 }
 
 void WsMessageClient::cancel_pending_timers()
