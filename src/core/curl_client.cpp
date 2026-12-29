@@ -19,16 +19,19 @@ namespace apostol
 namespace
 {
 
-// GET (also an empty method) and HEAD, in any letter case.
-bool follows_redirects(std::string_view method)
+// `text` is `upper` (given in upper case) in any letter case.
+bool is_nocase(std::string_view text, std::string_view upper)
 {
-    auto is = [method](std::string_view name) {
-        return method.size() == name.size()
-            && std::equal(method.begin(), method.end(), name.begin(), [](char a, char b) {
-                   return std::toupper(static_cast<unsigned char>(a)) == b;
-               });
-    };
-    return method.empty() || is("GET") || is("HEAD");
+    return text.size() == upper.size()
+        && std::equal(text.begin(), text.end(), upper.begin(), [](char a, char b) {
+               return std::toupper(static_cast<unsigned char>(a)) == b;
+           });
+}
+
+// GET (also an empty method) and HEAD, in any letter case.
+bool is_get_or_head(std::string_view method)
+{
+    return method.empty() || is_nocase(method, "GET") || is_nocase(method, "HEAD");
 }
 
 } // namespace
@@ -75,6 +78,10 @@ CurlClient::CurlClient(EventLoop& loop) : loop_(loop)
     curl_multi_setopt(multi_, CURLMOPT_SOCKETDATA, this);
     curl_multi_setopt(multi_, CURLMOPT_TIMERFUNCTION, &CurlClient::timer_callback);
     curl_multi_setopt(multi_, CURLMOPT_TIMERDATA, this);
+    // One transfer at a time on a connection, HTTP/2 included. A transfer that
+    // joined the connection of another would mark it as reused, and libcurl
+    // could then send the first one's request again (see perform()).
+    curl_multi_setopt(multi_, CURLMOPT_PIPELINING, static_cast<long>(CURLPIPE_NOTHING));
 }
 
 CurlClient::~CurlClient()
@@ -194,11 +201,26 @@ void CurlClient::perform(std::string_view url,
         curl_easy_setopt(xfer->easy, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
     }
 
-    // Custom headers
+    // One send per request. libcurl sends a request again by itself when a
+    // reused connection closes before the first byte of the answer; the far end
+    // may have acted on it by then. Only GET and HEAD may be repeated: every
+    // other request goes over a new connection, where libcurl repeats only what
+    // an HTTP/2 server refused unprocessed (REFUSED_STREAM, HTTP_1_1_REQUIRED).
+    const bool send_once = !is_get_or_head(method);
+    if (send_once)
+        curl_easy_setopt(xfer->easy, CURLOPT_FRESH_CONNECT, 1L);
+
+    // Custom headers. A request sent once carries no Expect, neither the
+    // caller's nor the one libcurl adds to a large body: after a 417 libcurl
+    // starts the request again, and that time takes a kept connection.
     for (const auto& [k, v] : headers) {
+        if (send_once && is_nocase(k, "EXPECT"))
+            continue;
         std::string h = k + ": " + v;
         xfer->headers_list = curl_slist_append(xfer->headers_list, h.c_str());
     }
+    if (send_once)
+        xfer->headers_list = curl_slist_append(xfer->headers_list, "Expect:");
     if (xfer->headers_list)
         curl_easy_setopt(xfer->easy, CURLOPT_HTTPHEADER, xfer->headers_list);
 
@@ -247,7 +269,7 @@ void CurlClient::perform(std::string_view url,
     // 3xx back with its Location header: libcurl would turn a POST into a
     // body-less GET on 301/302/303 and drop the body of PUT/PATCH/DELETE, and
     // the far end would see a request its sender never made.
-    const bool follow = follows_redirects(method) && xfer->post_data.empty();
+    const bool follow = is_get_or_head(method) && xfer->post_data.empty();
     curl_easy_setopt(xfer->easy, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
     if (follow)
         curl_easy_setopt(xfer->easy, CURLOPT_MAXREDIRS, 5L);

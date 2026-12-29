@@ -348,6 +348,14 @@ target_compile_options(fetch_redirect_test PRIVATE -Wall -Wextra -Wpedantic -Wno
 add_test(NAME fetch_redirect COMMAND fetch_redirect_test)
 set_tests_properties(fetch_redirect PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
+# curl_single_send_test — a CurlClient request other than GET and HEAD arrives
+# once when the server closes the connection without an answer.
+add_executable(curl_single_send_test curl_single_send_test.cpp)
+target_link_libraries(curl_single_send_test PRIVATE apostol)
+target_compile_options(curl_single_send_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+add_test(NAME curl_single_send COMMAND curl_single_send_test)
+set_tests_properties(curl_single_send PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
 # curl_teardown_test — destroying a CurlClient with an idle, pooled, pending,
 # resolving or connecting transfer does not end the process.
 add_executable(curl_teardown_test curl_teardown_test.cpp)
