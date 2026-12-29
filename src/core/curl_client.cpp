@@ -57,6 +57,16 @@ struct CurlClient::Transfer
     std::size_t  max_body{0};   // set_max_response_size() at the start; 0 — none
     bool         too_large{false};
 
+    // False when libcurl cannot allocate the entry; the list stays as it was.
+    bool add_header(const char* line)
+    {
+        curl_slist* list = curl_slist_append(headers_list, line);
+        if (!list)
+            return false;
+        headers_list = list;
+        return true;
+    }
+
     ~Transfer()
     {
         if (headers_list)
@@ -110,6 +120,17 @@ CurlClient::~CurlClient()
     for (auto fd : registered_fds_)
         loop_.remove_io(fd);
 
+    // Requests that have not completed end here, without a callback. One whose
+    // host name is still being resolved is not waited for: libcurl leaves its
+    // resolver thread to finish alone.
+    for (auto& xfer : transfers_) {
+#if LIBCURL_VERSION_NUM >= 0x075700   // 7.87.0
+        curl_easy_setopt(xfer->easy, CURLOPT_QUICK_EXIT, 1L);
+#endif
+        curl_multi_remove_handle(multi_, xfer->easy);
+    }
+    transfers_.clear();
+
     if (multi_)
         curl_multi_cleanup(multi_);
 }
@@ -135,9 +156,6 @@ void CurlClient::perform(std::string_view url,
             xfer->on_fail(CURLE_FAILED_INIT, "curl_easy_init() failed");
         return;
     }
-
-    // Store Transfer* for retrieval in callbacks
-    curl_easy_setopt(xfer->easy, CURLOPT_PRIVATE, xfer.get());
 
     // Protocols: HTTP(S) only, for the URL and for every redirect target.
     // libcurl's default also allows gopher/dict/ftp/file/..., which a URL taken
@@ -213,14 +231,20 @@ void CurlClient::perform(std::string_view url,
     // Custom headers. A request sent once carries no Expect, neither the
     // caller's nor the one libcurl adds to a large body: after a 417 libcurl
     // starts the request again, and that time takes a kept connection.
+    // A request is sent with all of its headers or not at all.
+    bool complete = true;
     for (const auto& [k, v] : headers) {
         if (send_once && is_nocase(k, "EXPECT"))
             continue;
-        std::string h = k + ": " + v;
-        xfer->headers_list = curl_slist_append(xfer->headers_list, h.c_str());
+        complete = complete && xfer->add_header((k + ": " + v).c_str());
     }
     if (send_once)
-        xfer->headers_list = curl_slist_append(xfer->headers_list, "Expect:");
+        complete = complete && xfer->add_header("Expect:");
+    if (!complete) {
+        if (xfer->on_fail)
+            xfer->on_fail(CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
+        return;
+    }
     if (xfer->headers_list)
         curl_easy_setopt(xfer->easy, CURLOPT_HTTPHEADER, xfer->headers_list);
 
@@ -274,17 +298,16 @@ void CurlClient::perform(std::string_view url,
     if (follow)
         curl_easy_setopt(xfer->easy, CURLOPT_MAXREDIRS, 5L);
 
-    // Add to multi handle — ownership transfers to curl_multi
-    auto code = curl_multi_add_handle(multi_, xfer->easy);
+    // Kept in transfers_ until check_multi_info() reports it or the client goes.
+    transfers_.push_back(std::move(xfer));
+    auto code = curl_multi_add_handle(multi_, transfers_.back()->easy);
     if (code != CURLM_OK) {
+        xfer = std::move(transfers_.back());
+        transfers_.pop_back();
         if (xfer->on_fail)
             xfer->on_fail(static_cast<int>(code),
                           curl_multi_strerror(code));
-        return;
     }
-
-    // Release ownership — Transfer will be deleted in check_multi_info()
-    xfer.release();
 }
 
 // ─── Convenience methods ────────────────────────────────────────────────────
@@ -600,11 +623,15 @@ void CurlClient::check_multi_info()
         CURL* easy = msg->easy_handle;
         CURLcode code = msg->data.result;
 
-        Transfer* xfer = nullptr;
-        curl_easy_getinfo(easy, CURLINFO_PRIVATE, &xfer);
-        if (!xfer) continue;
+        auto it = std::find_if(transfers_.begin(), transfers_.end(),
+                               [easy](const auto& t) { return t->easy == easy; });
+        if (it == transfers_.end())
+            continue;
 
-        // Remove from multi before invoking callbacks
+        // Out of transfers_ and of multi before invoking callbacks: they may
+        // start a request.
+        std::unique_ptr<Transfer> xfer = std::move(*it);
+        transfers_.erase(it);
         curl_multi_remove_handle(multi_, easy);
 
         if (code == CURLE_OK) {
@@ -631,8 +658,6 @@ void CurlClient::check_multi_info()
                     xfer->on_fail(static_cast<int>(code), curl_easy_strerror(code));
             }
         }
-
-        delete xfer;
     }
 }
 

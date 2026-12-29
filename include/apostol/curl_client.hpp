@@ -113,6 +113,9 @@ private:
     std::string proxy_;
     std::string ca_file_;
 
+    // Requests handed to multi_ and not reported yet
+    std::vector<std::unique_ptr<Transfer>> transfers_;
+
     // Track registered socket fds so we can clean up properly
     std::vector<curl_socket_t> registered_fds_;
 

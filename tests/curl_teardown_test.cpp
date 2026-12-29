@@ -16,6 +16,7 @@
 // client, and with the loop's epoll descriptor already closed (see run_case).
 // And a request started on a loop that cannot arm a timer does not throw
 // through curl_multi_add_handle().
+// A request that has not completed releases its callbacks with the client.
 // A case passes when the child exits 0.
 //
 // Usage: curl_teardown_test (exit 77 — skipped — without a loopback listener)
@@ -71,9 +72,14 @@ void silent(Conn& c, int)
     }
 }
 
+// Held by the callbacks of request(): a request that ends with its client
+// lets go of what they hold.
+const auto g_held = std::make_shared<int>(0);
+
 void request(CurlClient& client, const std::string& url, bool& done)
 {
-    client.get(url, {}, [&done](CurlResponse) { done = true; }, [&done](int, std::string_view) { done = true; });
+    client.get(url, {}, [&done, held = g_held](CurlResponse) { done = true; },
+               [&done, held = g_held](int, std::string_view) { done = true; });
 }
 
 // A request that must succeed: the connection it leaves in the pool is the
@@ -169,6 +175,11 @@ void run_case(const char* name, const std::function<void(EventLoop&, CurlClient&
             if (end == End::epoll_closed)
                 close_epoll();
             client.reset();
+            if (g_held.use_count() != 1) {
+                std::printf("curl_teardown_test: %s: the callbacks were not released\n", full.c_str());
+                std::fflush(stdout);
+                ::_exit(4);
+            }
             if (end == End::loop_runs)
                 settle(*loop, 50);   // a timer the client left behind would fire here
             loop.reset();

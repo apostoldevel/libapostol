@@ -14,7 +14,12 @@
 //      can make libcurl start again on a kept connection;
 //   5. HTTP/2 (with WITH_SSL and a libcurl that speaks it): a GET started while
 //      a POST waits for its answer does not join the POST's connection, and the
-//      POST arrives once when that connection is closed.
+//      POST arrives once when that connection is closed;
+//   6. every header given to a request is on the wire. When libcurl cannot
+//      allocate one of them (curl_slist_append is wrapped at link time, see
+//      CMakeLists.txt), nothing is sent and on_fail is called once;
+//   7. no header list is left allocated, by a request destroyed with its client
+//      either.
 //
 // Usage: curl_single_send_test (exit 77 — skipped — without a loopback listener)
 
@@ -60,6 +65,10 @@ void check(bool ok, const std::string& what)
     }
 }
 
+// The header line curl_slist_append refuses, and the entries not freed yet.
+std::string g_refuse;
+int         g_entries = 0;
+
 const std::string kBody = R"({"amount":1})";
 
 std::string lower(std::string s)
@@ -86,6 +95,13 @@ public:
         return "http://127.0.0.1:" + std::to_string(server_.port()) + path;
     }
     int         expects() const { return expects_.load(); }
+    // The head of the last request read, and how many were read.
+    std::string head() const
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        return head_;
+    }
+    int         requests() const { return requests_.load(); }
     // "<method> <body length>" of every request for /drop
     std::vector<std::string> dropped() const
     {
@@ -105,6 +121,12 @@ private:
             const auto        sp2      = in.find(' ', sp1 + 1);
             const std::string method   = in.substr(0, sp1);
             const std::string path     = in.substr(sp1 + 1, sp2 - sp1 - 1);
+
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                head_ = in.substr(0, head_end);
+            }
+            ++requests_;
 
             std::size_t       length = 0;
             const std::string name   = "\r\nContent-Length:";
@@ -144,6 +166,8 @@ private:
     const int                together_;
     std::atomic<int>         arrived_{0};
     std::atomic<int>         expects_{0};
+    std::atomic<int>         requests_{0};
+    std::string              head_;
     mutable std::mutex       mu_;
     std::vector<std::string> dropped_;
     Server                   server_;
@@ -266,6 +290,76 @@ void no_expectation(const char* method, const std::string& body,
               + std::to_string(peer.dropped().size()) + " times, on_fail " + std::to_string(r.failed));
 }
 
+const std::vector<std::pair<std::string, std::string>> kHeaders = {
+    {"Content-Type", "application/json"}, {"Idempotency-Key", "marker"}, {"X-Other", "1"}};
+
+// Every header arrives, each once.
+void all_headers(const char* method)
+{
+    g_entries = 0;
+    Peer peer(1);
+    Result r;
+    {
+        EventLoop  loop;
+        CurlClient c(loop);
+        send(c, peer.url("/echo"), method, kBody, r, kHeaders);
+        run_until(loop, [&] { return r.done + r.failed > 0; }, 6000);
+    }
+    const std::string label = std::string(method) + " with headers";
+    check(r.done == 1 && r.failed == 0 && r.status == 200, label + ": status " + std::to_string(r.status));
+    const std::string head = peer.head();
+    for (const auto& [k, v] : kHeaders) {
+        const std::string line = "\r\n" + k + ": " + v + "\r\n";
+        const auto        at   = head.find(line);
+        check(at != std::string::npos && head.find(line, at + 1) == std::string::npos,
+              label + ": '" + k + "' is not there once");
+    }
+    check(g_entries == 0, label + ": " + std::to_string(g_entries) + " header entries left");
+}
+
+// libcurl has no memory for the header `line`.
+void header_refused(const char* method, const std::string& line)
+{
+    const std::string label = std::string(method) + ", '" + line + "' not allocated";
+    g_entries = 0;
+    Peer   peer(1);
+    Result r;
+    {
+        EventLoop  loop;
+        CurlClient c(loop);
+        g_refuse = line;
+        send(c, peer.url("/echo"), method, kBody, r, kHeaders);
+        g_refuse.clear();
+        run_until(loop, [&] { return r.done + r.failed > 0; }, 3000);
+        settle(loop, 100);
+        check(peer.requests() == 0, label + ": sent " + std::to_string(peer.requests()) + " times");
+        check(r.failed == 1 && r.done == 0,
+              label + ": on_fail called " + std::to_string(r.failed) + " times, on_done " + std::to_string(r.done));
+
+        // The client stays usable.
+        Result next;
+        send(c, peer.url("/echo"), method, kBody, next, kHeaders);
+        run_until(loop, [&] { return next.done + next.failed > 0; }, 6000);
+        check(next.done == 1 && next.status == 200, label + ": the next request did not succeed");
+    }
+    check(g_entries == 0, label + ": " + std::to_string(g_entries) + " header entries left");
+}
+
+// The client goes right after the request was started.
+void destroyed_with_client()
+{
+    g_entries = 0;
+    Peer   peer(1);
+    Result r;
+    {
+        EventLoop  loop;
+        CurlClient c(loop);
+        send(c, peer.url("/echo"), "POST", kBody, r, kHeaders);
+    }
+    check(r.done + r.failed == 0, "POST, client destroyed: a callback was called");
+    check(g_entries == 0, "POST, client destroyed: " + std::to_string(g_entries) + " header entries left");
+}
+
 #ifdef WITH_SSL
 // An HTTP/2 server as far as the case needs one: it reads frames and counts
 // the HEADERS — one per request — without decoding them, and answers nothing.
@@ -359,6 +453,29 @@ void not_joined()
 
 } // namespace
 
+// The linker sends the library's calls here (-Wl,--wrap).
+extern "C" {
+curl_slist* __real_curl_slist_append(curl_slist* list, const char* line);
+void        __real_curl_slist_free_all(curl_slist* list);
+
+curl_slist* __wrap_curl_slist_append(curl_slist* list, const char* line)
+{
+    if (!g_refuse.empty() && g_refuse == line)
+        return nullptr;
+    curl_slist* grown = __real_curl_slist_append(list, line);
+    if (grown)
+        ++g_entries;
+    return grown;
+}
+
+void __wrap_curl_slist_free_all(curl_slist* list)
+{
+    for (const curl_slist* e = list; e; e = e->next)
+        --g_entries;
+    __real_curl_slist_free_all(list);
+}
+}
+
 int main()
 {
     ::signal(SIGPIPE, SIG_IGN);
@@ -384,6 +501,15 @@ int main()
     no_expectation("POST", large, {});
     no_expectation("PUT", large, {{"Content-Type", "text/plain"}});
     no_expectation("POST", kBody, {{"expect", "100-continue"}, {"X-Other", "1"}});
+
+    for (const char* method : {"POST", "GET"}) {
+        all_headers(method);
+        header_refused(method, "Content-Type: application/json");
+        header_refused(method, "Idempotency-Key: marker");
+        header_refused(method, "X-Other: 1");
+    }
+    header_refused("POST", "Expect:");
+    destroyed_with_client();
 
 #ifdef WITH_SSL
     not_joined();

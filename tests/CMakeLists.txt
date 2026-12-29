@@ -349,9 +349,14 @@ add_test(NAME fetch_redirect COMMAND fetch_redirect_test)
 set_tests_properties(fetch_redirect PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 # curl_single_send_test — a CurlClient request other than GET and HEAD arrives
-# once when the server closes the connection without an answer.
+# once when the server closes the connection without an answer, with all of its
+# headers or not at all.
 add_executable(curl_single_send_test curl_single_send_test.cpp)
 target_link_libraries(curl_single_send_test PRIVATE apostol)
+# The test counts the entries of header lists and refuses one: libcurl's two
+# functions go through its __wrap_ ones.
+target_link_options(curl_single_send_test PRIVATE
+    -Wl,--wrap=curl_slist_append,--wrap=curl_slist_free_all)
 target_compile_options(curl_single_send_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 add_test(NAME curl_single_send COMMAND curl_single_send_test)
 set_tests_properties(curl_single_send PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
