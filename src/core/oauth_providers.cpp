@@ -59,6 +59,11 @@ void OAuthProviders::load(const std::filesystem::path& oauth2_dir)
                         if (origin.is_string())
                             app.javascript_origins.push_back(origin.get<std::string>());
 
+                // Present but not a JSON true (a string, a number, null) reads
+                // as false: a mistyped value must not grant credentials.
+                if (auto it = section.find("allow_credentials"); it != section.end())
+                    app.allow_credentials = it->is_boolean() && it->get<bool>();
+
                 if (auto it = section.find("redirect_uris"); it != section.end() && it->is_array())
                     for (const auto& uri : *it)
                         if (uri.is_string())

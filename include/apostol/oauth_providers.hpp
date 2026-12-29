@@ -19,6 +19,11 @@ struct OAuthApp
     std::string algorithm;          // "HS256", "HS384", "HS512"
     std::vector<std::string> issuers;            // JWT iss claim values
     std::vector<std::string> javascript_origins; // CORS origins
+    // Whether a page of those origins may act with the browser's credentials
+    // (cookies). false: its requests are answered with CORS headers but without
+    // Access-Control-Allow-Credentials — for a client that authorises itself in
+    // a header. Absent = true; a value other than a JSON true reads as false.
+    bool allow_credentials = true;
     std::vector<std::string> redirect_uris;      // allowed redirect URIs
     std::vector<std::string> allowed_ips;         // IP whitelist (empty = any)
     std::vector<std::string> scopes;             // allowed OAuth2 scopes

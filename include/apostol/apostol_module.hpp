@@ -90,6 +90,14 @@ protected:
     /// True when @p origin is in the allow-list, or "*" is present.
     bool is_origin_allowed(std::string_view origin) const;
 
+    /// True when a page of @p origin may act with the browser's credentials
+    /// (cookies): the origin is in the module's own allow-list, or in the
+    /// javascript_origins of a client whose allow_credentials is not false. One
+    /// such client is enough — the same origin listed by a client without
+    /// credentials takes nothing away. Implies is_origin_allowed(). A module
+    /// that checks the origin of a request authorised by a cookie asks this.
+    bool is_origin_credentialed(std::string_view origin) const;
+
     /// Take allowed origins from the application's OAuthProviders: every
     /// javascript_origin of every client is allowed. The providers are read at
     /// each check, not copied — a reload (SIGHUP) replaces them in place, and a
@@ -103,7 +111,9 @@ protected:
     void load_allowed_origins(const OAuthProviders& providers);
     void load_allowed_origins(const OAuthProviders&&) = delete;
 
-    /// If the request carries an allowed Origin, add the four CORS headers.
+    /// If the request carries an allowed Origin, add the CORS headers;
+    /// Access-Control-Allow-Credentials only for a credentialed one
+    /// (is_origin_credentialed).
     /// Called automatically by execute() before every dispatched handler and
     /// before do_options().
     void cors(const HttpRequest& req, HttpResponse& resp);

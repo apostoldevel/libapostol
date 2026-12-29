@@ -229,6 +229,23 @@ bool ApostolModule::is_origin_allowed(std::string_view origin) const
     return false;
 }
 
+bool ApostolModule::is_origin_credentialed(std::string_view origin) const
+{
+    for (const auto& o : allowed_origins_) {
+        if (o == "*" || o == origin)
+            return true;
+    }
+    if (origin_providers_)
+        for (const auto& app : origin_providers_->apps()) {
+            if (!app.allow_credentials)
+                continue;
+            for (const auto& o : app.javascript_origins)
+                if (o == "*" || o == origin)
+                    return true;
+        }
+    return false;
+}
+
 const std::string& ApostolModule::get_allowed_headers_str() const
 {
     if (allowed_headers_cache_.empty()) {
@@ -253,8 +270,9 @@ void ApostolModule::cors(const HttpRequest& req, HttpResponse& resp)
     resp.set_carried_header("Access-Control-Allow-Origin",      origin)
         .set_carried_header("Access-Control-Allow-Methods",     std::string(get_allowed()))
         .set_carried_header("Access-Control-Allow-Headers",     get_allowed_headers_str())
-        .set_carried_header("Access-Control-Allow-Credentials", "true")
         .set_carried_header("Vary",                             "Origin");
+    if (is_origin_credentialed(origin))
+        resp.set_carried_header("Access-Control-Allow-Credentials", "true");
 }
 
 // ─── HTTP utilities (delegate to free functions in http_utils.hpp) ────────────
