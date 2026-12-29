@@ -3,17 +3,23 @@
 // client's javascript_origins. In this process; no node, no database.
 //
 // Usage: cors_credentials_test <dir>
-// Exit: 0 pass, 1 fail, 2 usage.
+// <dir> exists; the test works in a new directory of its own inside it and
+// removes that one only.
+// Exit: 0 pass, 1 fail, 2 usage or no directory to work in.
 
 #include "apostol/apostol_module.hpp"
 #include "apostol/http.hpp"
 #include "apostol/oauth_providers.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 using namespace apostol;
 namespace fs = std::filesystem;
@@ -110,11 +116,16 @@ int main(int argc, char** argv)
         std::printf("usage: cors_credentials_test <dir>\n");
         return 2;
     }
-    const fs::path dir = argv[1];
-    fs::remove_all(dir);
-    fs::create_directories(dir);
+    // mkdtemp makes a directory that was not there, or none.
+    std::string made = (fs::path(argv[1]) / "cors_credentials_test.XXXXXX").string();
+    if (::mkdtemp(made.data()) == nullptr) {
+        std::printf("cors_credentials_test: no directory in %s: %s\n", argv[1], std::strerror(errno));
+        return 2;
+    }
+    const fs::path dir  = made;
+    const fs::path file = dir / "default.json";
 
-    write(dir / "default.json", R"({
+    write(file, R"({
         "absent":  {"javascript_origins": ["https://absent.example.com", "https://shared.example.com"]},
         "yes":     {"javascript_origins": ["https://yes.example.com"], "allow_credentials": true},
         "no":      {"javascript_origins": ["app://localhost", "https://shared.example.com"],
@@ -146,13 +157,20 @@ int main(int argc, char** argv)
 
     // "*" of a client without credentials allows any origin, credentials to none
     // but those another client lists; the providers are read live.
-    write(dir / "default.json", R"({
+    write(file, R"({
         "any": {"javascript_origins": ["*"], "allow_credentials": false},
         "web": {"javascript_origins": ["https://web.example.com"]}
     })");
     load(providers, dir);
     expect_origin(module, "https://other.example.com", Expect::plain);
     expect_origin(module, "https://web.example.com",   Expect::credentialed);
+
+    // One by one, not recursively: what the test did not write stays.
+    std::error_code ec;
+    fs::remove(file, ec);
+    check(!ec, "remove " + file.string());
+    fs::remove(dir, ec);
+    check(!ec, "remove " + dir.string());
 
     if (g_failed == 0)
         std::printf("cors_credentials_test: PASS\n");

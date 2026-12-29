@@ -67,7 +67,7 @@ add_executable(cors_credentials_test cors_credentials_test.cpp)
 target_link_libraries(cors_credentials_test PRIVATE apostol)
 target_compile_options(cors_credentials_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 add_test(NAME cors_credentials
-         COMMAND cors_credentials_test "${CMAKE_CURRENT_BINARY_DIR}/cors_credentials_test.d")
+         COMMAND cors_credentials_test "${CMAKE_CURRENT_BINARY_DIR}")
 
 # ip_allow_list_test — IpAllowList in this process; no node, no files.
 add_executable(ip_allow_list_test ip_allow_list_test.cpp)
