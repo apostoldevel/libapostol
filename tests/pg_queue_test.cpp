@@ -37,6 +37,11 @@
 using namespace apostol;
 using namespace std::chrono_literals;
 
+static_assert(PgPool::queue_rejected(PgPool::queue_full_refusal));
+static_assert(!PgPool::queue_rejected("connection lost"));
+static_assert(!PgPool::queue_rejected("ERROR: the pool's queue is full"));
+static_assert(!PgPool::queue_rejected("not sent: waited longer than 1s"));
+
 namespace
 {
 
@@ -88,11 +93,12 @@ void timeout()
     bool result_not_ok = false;
     for (int i = 0; i < 100; ++i)
         pool.execute("SELECT 1", {}, [&](std::string_view e) {
-            (std::string_view(e).starts_with("not sent: waited longer than 1s") ? expired : other)++;
+            (PgPool::queue_rejected(e) ? expired : other)++;
         });
     // A caller with no error handler gets a result that is not ok().
     pool.execute("SELECT 1", [&](std::vector<PgResult> r) {
-        result_not_ok = r.size() == 1 && !r[0].ok();
+        result_not_ok = r.size() == 1 && !r[0].ok()
+            && PgPool::queue_rejected(r[0].error_message());
     });
     loop.run_for(500ms);
     check(expired == 0, "timeout: nothing failed before the limit");

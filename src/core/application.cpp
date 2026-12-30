@@ -3296,6 +3296,50 @@ void Application::detach_ipc()
 #endif
 }
 
+#ifdef WITH_POSTGRESQL
+void PgPool::pool_rows(MetricsText& m, const std::string& name) const
+{
+    const MetricLabels pl{{"pool", name}};
+    m.gauge("worker_db_pool_connections", "Connections of the process's database pool.",
+            static_cast<double>(connection_count()), pl);
+    m.gauge("worker_db_pool_queued", "Queries waiting for a free connection of the pool.",
+            static_cast<double>(queue_size()), pl);
+    m.gauge("worker_db_pool_outstanding", "Queries queued or sent whose result is awaited.",
+            static_cast<double>(outstanding()), pl);
+
+    m.counter("worker_db_pool_queue_refused_total", "Queries refused because the queue was full.",
+              static_cast<double>(refused_total_), pl);
+    m.counter("worker_db_pool_queue_expired_total", "Queries that expired in the queue.",
+              static_cast<double>(expired_total_), pl);
+    m.counter("worker_db_pool_queue_wait_seconds_sum", "Total time queued until dispatch or expiry.",
+              wait_seconds_, pl);
+    m.counter("worker_db_pool_queue_wait_seconds_count", "Queue waits ending in dispatch or expiry.",
+              static_cast<double>(wait_count_), pl);
+
+    const auto channels = listens();
+    if (channels.empty())
+        return;   // no LISTEN connection is wanted
+    m.gauge("db_listener_up", "1 — the pool's LISTEN connection is up.",
+            listener_up() ? 1 : 0, pl);
+
+    // A channel made for one subscriber carries a name that changes with
+    // every new subscription: the row is named by its label (set by the
+    // subscriber, PgPool::set_listen_label) and listen="personal", so it
+    // outlives a resubscription. Two of one label in a process: live only
+    // if both are.
+    std::map<std::pair<std::string, std::string>, bool> rows;   // (name, listen) → live
+    for (const auto& ch : channels) {
+        auto       label    = listen_label(ch);
+        const bool personal = !label.empty();
+        auto [row, fresh] = rows.try_emplace({personal ? std::move(label) : ch, personal ? "personal" : "shared"}, true);
+        row->second = row->second && listening(ch);
+    }
+    for (const auto& [key, live] : rows)
+        m.gauge("db_listen", "1 — the server confirmed LISTEN on the channel.", live ? 1 : 0,
+                {{"pool", name}, {"channel", key.first}, {"listen", key.second}});
+}
+#endif
+
 std::string Application::process_metrics() const
 {
     if (!metrics_enabled_)
@@ -3305,41 +3349,10 @@ std::string Application::process_metrics() const
     MetricsText m(metrics_prefix_, {{"role", metrics_role(me)}, {"worker", std::to_string(me.number)}});
 
 #ifdef WITH_POSTGRESQL
-    auto pool_rows = [&m](const PgPool& pool, const std::string& name) {
-        const MetricLabels pl{{"pool", name}};
-        m.gauge("worker_db_pool_connections", "Connections of the process's database pool.",
-                static_cast<double>(pool.connection_count()), pl);
-        m.gauge("worker_db_pool_queued", "Queries waiting for a free connection of the pool.",
-                static_cast<double>(pool.queue_size()), pl);
-        m.gauge("worker_db_pool_outstanding", "Queries queued or sent whose result is awaited.",
-                static_cast<double>(pool.outstanding()), pl);
-
-        const auto channels = pool.listens();
-        if (channels.empty())
-            return;   // no LISTEN connection is wanted
-        m.gauge("db_listener_up", "1 — the pool's LISTEN connection is up.",
-                pool.listener_up() ? 1 : 0, pl);
-
-        // A channel made for one subscriber carries a name that changes with
-        // every new subscription: the row is named by its label (set by the
-        // subscriber, PgPool::set_listen_label) and listen="personal", so it
-        // outlives a resubscription. Two of one label in a process: live only
-        // if both are.
-        std::map<std::pair<std::string, std::string>, bool> rows;   // (name, listen) → live
-        for (const auto& ch : channels) {
-            auto       label    = pool.listen_label(ch);
-            const bool personal = !label.empty();
-            auto [row, fresh] = rows.try_emplace({personal ? std::move(label) : ch, personal ? "personal" : "shared"}, true);
-            row->second = row->second && pool.listening(ch);
-        }
-        for (const auto& [key, live] : rows)
-            m.gauge("db_listen", "1 — the server confirmed LISTEN on the channel.", live ? 1 : 0,
-                    {{"pool", name}, {"channel", key.first}, {"listen", key.second}});
-    };
     if (db_pool_)
-        pool_rows(*db_pool_, "default");
+        db_pool_->pool_rows(m, "default");
     for (const auto& [name, pool] : named_pools_)
-        pool_rows(*pool, name);
+        pool->pool_rows(m, name);
 
     if (leader_lock_)
         m.gauge("leader", "1 — the process holds the leader lock of its role.",

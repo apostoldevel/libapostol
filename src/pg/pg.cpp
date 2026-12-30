@@ -1593,6 +1593,8 @@ void PgPool::dispatch_queue(PgConnection& conn)
             if (pg_logger_ && !front->quiet())
                 pg_logger_->error("Query {} failed: {}", front->id(), error);
             lost_.push_back(Lost{nullptr, std::move(error), std::move(result)});
+            record_wait(*front, now);
+            ++expired_total_;
             lost_.back().query = std::move(front);
             queue_.pop_front();
             expired_any = true;
@@ -1636,6 +1638,7 @@ void PgPool::dispatch_queue(PgConnection& conn)
     // Owned by inflight_ before the connection points at it — see execute().
     PgQuery* raw_q = queue_.front().get();
     inflight_.push_back(std::move(queue_.front()));
+    record_wait(*raw_q, now);
     queue_.pop_front();
     conn.set_current_query(raw_q);
     if (refused_full_ && queue_.size() < queue_limit_)
@@ -2450,6 +2453,7 @@ bool PgPool::refuse_full(std::unique_ptr<PgQuery>& q)
     lost_.push_back(Lost{nullptr, std::move(error), std::move(result)});
     lost_.back().query = std::move(q);
     ++refused_full_;
+    ++refused_total_;
     arm_lost_delivery();
     return true;
 }
@@ -2476,8 +2480,8 @@ bool PgPool::expired(const PgQuery& q, std::chrono::steady_clock::time_point now
 
 std::string PgPool::expired_error() const
 {
-    return fmt::format("not sent: waited longer than {}s in the queue for a connection",
-                       queue_timeout_.count());
+    return fmt::format("{}{}{}", queue_expired_prefix, queue_timeout_.count(),
+                       queue_expired_suffix);
 }
 
 std::size_t PgPool::expire_queued(std::chrono::steady_clock::time_point now)
@@ -2503,6 +2507,8 @@ std::size_t PgPool::expire_queued(std::chrono::steady_clock::time_point now)
         std::string error = expired_error();
         PgResult result = PgResult::lost(error);
         lost_.push_back(Lost{nullptr, std::move(error), std::move(result)});
+        record_wait(**it, now);
+        ++expired_total_;
         lost_.back().query = std::move(*it);
         it = queue_.erase(it);
         last = lost_.back().query->id();

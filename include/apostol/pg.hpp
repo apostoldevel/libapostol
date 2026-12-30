@@ -31,6 +31,8 @@
 namespace apostol
 {
 
+class MetricsText;
+
 // ── PgResult ──────────────────────────────────────────────────────────────────
 
 /// RAII wrapper over PGresult*.
@@ -738,6 +740,25 @@ public:
     /// queue_limit() queries already. Constant, so that a caller can tell it
     /// from a server error.
     static constexpr std::string_view queue_full_refusal = "the pool's queue is full";
+    static constexpr std::string_view queue_expired_prefix = "not sent: waited longer than ";
+    static constexpr std::string_view queue_expired_suffix = "s in the queue for a connection";
+
+    /// Only pool failures before dispatch allow a caller to retry.
+    static constexpr bool queue_rejected(std::string_view error)
+    {
+        if (error == queue_full_refusal)
+            return true;
+        if (!error.starts_with(queue_expired_prefix))
+            return false;
+        error.remove_prefix(queue_expired_prefix.size());
+        if (!error.ends_with(queue_expired_suffix))
+            return false;
+        error.remove_suffix(queue_expired_suffix.size());
+        return !error.empty() && error.find_first_not_of("0123456789") == error.npos;
+    }
+
+    void pool_rows(MetricsText& metrics, const std::string& name) const;
+
 
     /// The error text of a statement refused for a NUL byte (execute(),
     /// listener_execute()). Constant, so that a caller can tell it from a
@@ -1053,6 +1074,12 @@ private:
     /// The error text of a query past queue_timeout_.
     std::string expired_error() const;
 
+    void record_wait(const PgQuery& query, std::chrono::steady_clock::time_point now)
+    {
+        ++wait_count_;
+        wait_seconds_ += std::chrono::duration<double>(now - query.queued_at()).count();
+    }
+
     /// Arm the once-a-second check of the queue's age, if a timeout is set,
     /// the queue holds anything and it is not armed. Refused by the loop, it
     /// is logged: heartbeat() checks as well, and the next query queued arms
@@ -1148,6 +1175,11 @@ private:
     std::chrono::seconds                       queue_timeout_{0};
     EventLoop::TimerId                         queue_timer_{EventLoop::kInvalidTimer};
     std::uint64_t                              refused_full_{0};  // in the current run, 0 — none
+    std::uint64_t refused_total_{0};
+    std::uint64_t expired_total_{0};
+    std::uint64_t wait_count_{0};
+    double wait_seconds_{0};
+
 
     // Exponential backoff for connect failures: prevents auth-fail / unreachable-host
     // tight loop from hammering PG with retries at full event-loop speed (and
