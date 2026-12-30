@@ -350,6 +350,9 @@ protected:
     // ── Virtual hooks ─────────────────────────────────────────────────────────
 
     // Called in master/single once, before workers are spawned (or loop starts).
+    // The signals of the process are blocked here: one that arrives is handled
+    // when the loop runs, so a long wait in this hook delays a stop. A program
+    // started from here inherits the mask.
     virtual void on_start() {}
 
     // Called in master after config is reloaded (SIGHUP) — only when the new

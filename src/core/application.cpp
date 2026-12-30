@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -337,6 +338,23 @@ void Application::print_version_info() const
 
 // ─── Process dispatch ─────────────────────────────────────────────────────────
 
+namespace
+{
+// Blocks the signals the role's loop will take (add_signal in its run
+// function: the lists go together). One that arrives while the process is
+// still starting waits for the loop's signalfd and is handled there. Without
+// it the default action of a stop signal ended the process at once, its pid
+// file left behind — or, for process 1 of a pid namespace, it was dropped.
+void hold_signals(std::initializer_list<int> signums)
+{
+    sigset_t mask;
+    sigemptyset(&mask);
+    for (const int signum : signums)
+        sigaddset(&mask, signum);
+    ::sigprocmask(SIG_BLOCK, &mask, nullptr);
+}
+} // namespace
+
 void Application::start_process()
 {
     // Helper flag in config → switch role to helper
@@ -371,6 +389,9 @@ void Application::start_process()
 
     if (role_ == ProcessRole::master)
     {
+        // Before the pid file, which tells others whom to signal, and before the
+        // first fork; a child drops the mask in fork_child().
+        hold_signals({SIGCHLD, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGWINCH, SIGUSR1});
         write_pid_file();
         PidFile pid_file{*this};
         daemon_ready();   // -d: the launcher exits 0 now
@@ -419,6 +440,7 @@ void Application::start_process()
     }
     else if (role_ == ProcessRole::helper)
     {
+        hold_signals({SIGTERM, SIGINT, SIGQUIT, SIGUSR1});
         write_pid_file();
         PidFile pid_file{*this};
         daemon_ready();   // -d: the launcher exits 0 now
@@ -429,6 +451,7 @@ void Application::start_process()
     {
         // Default: single process — no fork
         role_ = ProcessRole::single;
+        hold_signals({SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1});
         write_pid_file();
         PidFile pid_file{*this};
         daemon_ready();   // -d: the launcher exits 0 now
@@ -1097,8 +1120,8 @@ void Application::master_run()
         for (auto& [_, file_log] : file_loggers_) file_log->reopen();
     }));
 
-    // Reap any children that died during the spawn→eventloop window
-    // (their SIGCHLD was lost before signalfd was set up).
+    // Reap the children that died before the loop: a stop signal held during
+    // the start is not to count on a child already gone.
     reap_children();
 
     loop.run();
@@ -1529,11 +1552,6 @@ void Application::single_run()
 
 void Application::worker_run()
 {
-    // Unblock signals inherited from master (master blocks them for signalfd)
-    sigset_t empty;
-    sigemptyset(&empty);
-    ::sigprocmask(SIG_SETMASK, &empty, nullptr);
-
     // Re-arm the alternate signal stack: POSIX does not inherit sigaltstack across fork().
     setup_crash_altstack();
 
@@ -1617,10 +1635,6 @@ void Application::worker_run()
 
 void Application::helper_run()
 {
-    sigset_t empty;
-    sigemptyset(&empty);
-    ::sigprocmask(SIG_SETMASK, &empty, nullptr);
-
     // Re-arm the alternate signal stack: POSIX does not inherit sigaltstack across fork().
     setup_crash_altstack();
 
@@ -1784,10 +1798,7 @@ void Application::helper_run()
 
 void Application::custom_process_run(CustomProcess& proc)
 {
-    // 1. Signal unblock (inherited from master's signalfd mask)
-    sigset_t empty;
-    sigemptyset(&empty);
-    ::sigprocmask(SIG_SETMASK, &empty, nullptr);
+    // 1. The master's signal mask is dropped already (fork_child)
 
     // 2. Crash handler (POSIX does not inherit sigaltstack across fork)
     setup_crash_altstack();
@@ -2000,6 +2011,12 @@ void Application::custom_fn_run(const std::function<void(EventLoop&)>& fn, std::
     loop.add_signal(SIGTERM, [&loop](const signalfd_siginfo&) { loop.stop(); });
     loop.add_signal(SIGQUIT, [&loop](const signalfd_siginfo&) { loop.stop(); });
     loop.add_signal(SIGINT,  [&loop](const signalfd_siginfo&) { loop.stop(); });
+    // The master forwards it to every child; its default action ends one.
+    loop.add_signal(SIGUSR1, [this](const signalfd_siginfo&) {
+        logger_->notice("SIGUSR1 — custom process reopening logs");
+        logger_->reopen();
+        for (auto& [_, file_log] : file_loggers_) file_log->reopen();
+    });
     try
     {
         fn(loop);
@@ -2118,6 +2135,12 @@ pid_t Application::fork_child(ProcessRole role, std::string child_name,
             master_loop_ = nullptr;
         }
         ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+
+        // The master blocks its signals, for its signalfd; the child starts with
+        // none blocked, and its own loop blocks those it takes.
+        sigset_t empty;
+        sigemptyset(&empty);
+        ::sigprocmask(SIG_SETMASK, &empty, nullptr);
 
         role_ = role;
 

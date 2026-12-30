@@ -401,6 +401,18 @@ foreach(case ${module_teardown_cases})
     set_tests_properties(module_teardown_${case} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# startup_signal_test — a signal sent after the pid file is written and before
+# the process's loop takes signals; the children do not keep the master's mask.
+# The pid1 case needs a pid namespace, skipped where it is refused.
+add_executable(startup_signal_test startup_signal_test.cpp)
+target_link_libraries(startup_signal_test PRIVATE apostol)
+target_compile_options(startup_signal_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+foreach(case on_start single helper before_loop reload pid1 child_mask)
+    add_test(NAME startup_signal_${case}
+             COMMAND startup_signal_test ${case} "${CMAKE_CURRENT_BINARY_DIR}/startup_signal_${case}.d")
+    set_tests_properties(startup_signal_${case} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endforeach()
+
 # logger_test — FileTarget when a reopen or a compression is refused; no node.
 add_executable(logger_test logger_test.cpp)
 target_link_libraries(logger_test PRIVATE apostol ${CMAKE_DL_LIBS})
