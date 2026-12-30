@@ -17,8 +17,11 @@ namespace apostol
 using PgResultHandler = std::function<void(
     std::shared_ptr<HttpConnection> conn, std::vector<PgResult> results)>;
 
+/// Queue failures allow a retry. Other failures may follow execution.
+void reply_pg_error(HttpResponse& resp, std::string_view error);
+
 /// Deferred PG dispatch: marks response as deferred, captures connection_ctx,
-/// executes @p sql on @p pool. On PG exception, sends 500 JSON error via conn.
+/// executes @p sql on @p pool. On PG exception, sends a 503 or 500 JSON error via conn.
 ///
 /// One on_exception lambda for every module that answers HTTP from a query.
 ///

@@ -9,6 +9,16 @@
 namespace apostol
 {
 
+void reply_pg_error(HttpResponse& resp, std::string_view error)
+{
+    if (PgPool::queue_rejected(error)) {
+        resp.set_header("Retry-After", "1");
+        reply_error(resp, HttpStatus::service_unavailable, "Service temporarily unavailable.");
+        return;
+    }
+    reply_error(resp, HttpStatus::internal_server_error, error);
+}
+
 void exec_sql(PgPool& pool, const HttpRequest& req, HttpResponse& resp,
               std::string sql, PgResultHandler on_result, bool quiet)
 {
@@ -31,10 +41,10 @@ void exec_sql(PgPool& pool, const HttpRequest& req, HttpResponse& resp,
         [conn, handler = std::move(on_result)](std::vector<PgResult> results) {
             handler(conn, std::move(results));
         },
-        // on_exception — shared pattern: 500 JSON error
+        // on_exception
         [conn](std::string_view error) {
             HttpResponse r;
-            reply_error(r, HttpStatus::internal_server_error, error);
+            reply_pg_error(r, error);
             conn->send_response(r);
         },
         quiet);
