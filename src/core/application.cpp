@@ -673,6 +673,12 @@ Application::StagedConfig Application::read_config(bool reload) const
                 }
             }
 
+    try {
+        validate_config(*staged.config, staged.settings, errors);
+    } catch (const ConfigError& e) {
+        errors.push_back({"application", e.what()});
+    }
+
     if (!errors.empty())
     {
         for (auto& e : errors)

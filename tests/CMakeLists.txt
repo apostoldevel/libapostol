@@ -376,7 +376,7 @@ target_link_libraries(process_model_test PRIVATE apostol)
 target_compile_options(process_model_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 foreach(case fork_retry own_pid pid_mode privilege crash_fd crash_reload
              worker_sigint child_fds environ args daemon_refused
-             fork_retry_nofd reload_spawn stop_kind privilege_stop)
+             fork_retry_nofd reload_spawn stop_kind privilege_stop validate_start validate_master validate_single)
     add_test(NAME process_model_${case}
              COMMAND process_model_test ${case} "${CMAKE_CURRENT_BINARY_DIR}/process_model_${case}.d")
     set_tests_properties(process_model_${case} PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)

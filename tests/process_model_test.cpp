@@ -187,6 +187,7 @@ protected:
 
 // The application in a child of this process, with -p and -c of the case and
 // `extra` arguments; `before` runs in the child first.
+template<class App = TestApp>
 pid_t start_app(std::vector<std::string> extra = {}, std::function<void()> before = {})
 {
     std::fflush(stdout);
@@ -210,10 +211,11 @@ pid_t start_app(std::vector<std::string> extra = {}, std::function<void()> befor
 
     int rc = 0;
     {
-        TestApp app;
+        App app;
         rc = app.run(static_cast<int>(args.size()), argv.data());
     }
     std::fflush(stdout);
+    std::fflush(stderr);
     ::_exit(rc);
 }
 
@@ -266,6 +268,85 @@ void config(const std::string& process, const std::string& log_file = "logs/erro
   "log": {{ "level": "notice", "file": "{}" }}
 }}
 )", process, port, log_file));
+}
+
+class ConfigApp final : public Application
+{
+public:
+    ConfigApp() : Application("process_model_test") {}
+
+    void validate_config(const Config& candidate, const AppSettings& settings,
+                         std::vector<ValidationError>& errors) const override
+    {
+        if (candidate.get_int("capacity") < settings.workers)
+            errors.push_back({"capacity", "too small for the worker count"});
+    }
+
+    void on_start() override { write_file(g_dir / "started", "yes"); }
+    void on_reload() override { write_file(g_dir / "reloaded", "yes"); }
+    void on_worker_start(EventLoop&) override
+    {
+        std::ofstream(spawns_file(), std::ios::app) << ::getpid() << '\n';
+    }
+
+    ~ConfigApp() override
+    {
+        if (fs::exists(g_dir / "started"))
+            write_file(g_dir / "active", config().json().at("capacity").dump());
+    }
+};
+
+void config_capacity(bool master, const nlohmann::json& value)
+{
+    config(fmt::format(R"("master": {}, "helper": false, "user": "")", master));
+    auto json = nlohmann::json::parse(read_file(conf_file()));
+    json["capacity"] = value;
+    write_file(conf_file(), json.dump());
+}
+
+void case_validate_start()
+{
+    const auto refused = [](std::vector<std::string> args, const char* what) {
+        const auto pid = start_app<ConfigApp>(args, [] {
+            if (!std::freopen((g_dir / "stderr").c_str(), "w", stderr))
+                ::_exit(2);
+        });
+        const int rc = pid > 0 ? wait_exit(pid, 3s) : -1;
+        const auto diagnostic = read_file(g_dir / "stderr");
+        std::printf("%s", diagnostic.c_str());
+        check(rc == 1 && diagnostic.find("capacity") != std::string::npos, what);
+        check(!fs::exists(g_dir / "started") && !fs::exists(spawns_file()), "no role started");
+    };
+    config_capacity(false, 0);
+    refused({"-t"}, "-t refuses capacity");
+    config_capacity(false, "bad");
+    refused({"-t", "-w", "300"}, "a typed getter error joins the settings errors");
+    check(read_file(g_dir / "stderr").find("[workers]") != std::string::npos,
+          "the worker count error is also reported");
+    refused({}, "start refuses capacity");
+}
+
+void case_validate_config(bool master)
+{
+    config_capacity(master, 2);
+    const auto pid = start_app<ConfigApp>();
+    if (pid <= 0) {
+        check(false, "fork for reload");
+        return;
+    }
+    check(wait_for([] { return !read_file(spawns_file()).empty(); }, 10s), "worker ready");
+    const auto initial = read_file(spawns_file());
+    config_capacity(master, master ? nlohmann::json("bad") : nlohmann::json(0));
+    ::kill(pid, SIGHUP);
+    check(wait_for([] { return log_has("config reload failed") || fs::exists(g_dir / "reloaded"); }, 5s)
+          && log_has("capacity") && !fs::exists(g_dir / "reloaded"), "reload refuses capacity");
+    pid_t worker = 0;
+    std::istringstream(initial) >> worker;
+    check(worker > 0 && ::kill(worker, 0) == 0 && read_file(spawns_file()) == initial
+          && ::kill(pid, 0) == 0, "same processes after reload");
+    ::kill(pid, SIGTERM);
+    check(wait_exit(pid, 15s) == 0 && read_file(g_dir / "active") == "2",
+          "original capacity still active at shutdown");
 }
 
 // ─── fork_retry ──────────────────────────────────────────────────────────────
@@ -702,6 +783,9 @@ int main(int argc, char* argv[])
     else if (name == "worker_sigint")  case_worker_sigint();
     else if (name == "child_fds")      case_child_fds();
     else if (name == "environ")        case_environ();
+    else if (name == "validate_start") case_validate_start();
+    else if (name == "validate_master") case_validate_config(true);
+    else if (name == "validate_single") case_validate_config(false);
     else if (name == "args")           case_args();
     else if (name == "daemon_refused") case_daemon_refused();
     else if (name == "fork_retry_nofd") case_fork_retry_nofd();

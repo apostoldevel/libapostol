@@ -349,6 +349,12 @@ public:
 protected:
     // ── Virtual hooks ─────────────────────────────────────────────────────────
 
+    // Check the candidate for startup, -t and reload, after CLI overrides.
+    // Append errors or throw ConfigError. Do not apply changes or retain
+    // references: the candidate can still be refused.
+    virtual void validate_config(const Config&, const AppSettings&,
+                                 std::vector<ValidationError>&) const {}
+
     // Called in master/single once, before workers are spawned (or loop starts).
     // The signals of the process are blocked here: one that arrives is handled
     // when the loop runs, so a long wait in this hook delays a stop. A program
