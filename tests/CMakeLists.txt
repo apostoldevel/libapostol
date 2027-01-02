@@ -340,6 +340,14 @@ target_compile_options(fetch_limit_test PRIVATE -Wall -Wextra -Wpedantic -Wno-un
 add_test(NAME fetch_limit COMMAND fetch_limit_test)
 set_tests_properties(fetch_limit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
+# fetch_chunks_test — the body handed out piece by piece, with its status,
+# while the response is still arriving.
+add_executable(fetch_chunks_test fetch_chunks_test.cpp)
+target_link_libraries(fetch_chunks_test PRIVATE apostol)
+target_compile_options(fetch_chunks_test PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+add_test(NAME fetch_chunks COMMAND fetch_chunks_test)
+set_tests_properties(fetch_chunks PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
 # fetch_redirect_test — CurlClient and FetchClient follow a redirect for GET
 # only; a request with a body gets the redirect status back.
 add_executable(fetch_redirect_test fetch_redirect_test.cpp)

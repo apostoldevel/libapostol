@@ -49,6 +49,7 @@ struct CurlClient::Transfer
     DoneHandler  on_done;
     FailHandler  on_fail;
     WriteHandler on_write;
+    ChunkHandler on_chunk;
 
     // Outbound address filter: a snapshot of the process policy, so a
     // reload mid-transfer does not change the rules under it; null when off.
@@ -143,12 +144,14 @@ void CurlClient::perform(std::string_view url,
                           const std::vector<std::pair<std::string, std::string>>& headers,
                           DoneHandler on_done,
                           FailHandler on_fail,
-                          WriteHandler on_write)
+                          WriteHandler on_write,
+                          ChunkHandler on_chunk)
 {
     auto xfer = std::make_unique<Transfer>();
     xfer->on_done  = std::move(on_done);
     xfer->on_fail  = std::move(on_fail);
     xfer->on_write = std::move(on_write);
+    xfer->on_chunk = std::move(on_chunk);
 
     xfer->easy = curl_easy_init();
     if (!xfer->easy) {
@@ -531,6 +534,12 @@ size_t CurlClient::write_callback(char* ptr, size_t size, size_t nmemb, void* us
     try {
         if (xfer->on_write)
             xfer->on_write(std::string_view(ptr, total));
+
+        if (xfer->on_chunk && total > 0) {
+            long status = 0;
+            curl_easy_getinfo(xfer->easy, CURLINFO_RESPONSE_CODE, &status);
+            xfer->on_chunk(static_cast<int>(status), std::string_view(ptr, total));
+        }
 
         xfer->body.append(ptr, total);
     } catch (...) {

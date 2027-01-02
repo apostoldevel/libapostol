@@ -11,6 +11,12 @@
 #include <string_view>
 #include <vector>
 
+// FetchClient::request() takes a last argument, ChunkHandler. Modules are
+// pinned against different libapostol revisions across projects; a module
+// that wants the hook tests this macro instead of failing to build on an
+// older library.
+#define APOSTOL_FETCH_CHUNKS 1
+
 namespace apostol
 {
 
@@ -41,6 +47,7 @@ public:
     using Headers      = std::vector<std::pair<std::string, std::string>>;
     using DoneHandler  = std::function<void(FetchResponse)>;
     using ErrorHandler = std::function<void(std::string_view)>;
+    using ChunkHandler = std::function<void(int status_code, std::string_view chunk)>;
 
     enum class Backend { auto_select, curl, http };
 
@@ -53,9 +60,15 @@ public:
     /// Which backend is actually active.
     Backend active_backend() const;
 
+    /// @p on_chunk, if given, gets the response body piece by piece as it
+    /// arrives, with the status; on_done still gets the whole of it. Only the
+    /// curl backend calls it (active_backend()); HttpClient never does. It is
+    /// called from inside libcurl and may only take the bytes: see
+    /// CurlClient::perform().
     void request(std::string_view method, std::string_view url,
                  std::string_view body, const Headers& headers,
-                 DoneHandler on_done, ErrorHandler on_error);
+                 DoneHandler on_done, ErrorHandler on_error,
+                 ChunkHandler on_chunk = {});
 
     void get(std::string_view url, const Headers& headers,
              DoneHandler on_done, ErrorHandler on_error);

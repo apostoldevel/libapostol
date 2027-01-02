@@ -42,6 +42,7 @@ public:
     using DoneHandler  = std::function<void(CurlResponse)>;
     using FailHandler  = std::function<void(int curl_code, std::string_view error)>;
     using WriteHandler = std::function<void(std::string_view chunk)>;
+    using ChunkHandler = std::function<void(int status_code, std::string_view chunk)>;
 
     explicit CurlClient(EventLoop& loop);
     ~CurlClient();
@@ -50,13 +51,22 @@ public:
     CurlClient& operator=(const CurlClient&) = delete;
 
     /// Perform an async HTTP request.
+    ///
+    /// @p on_write and @p on_chunk are given the body as it arrives, after
+    /// content decoding, cut wherever the network cut it; @p on_chunk also gets
+    /// the status of the response the piece belongs to. The whole body is still
+    /// collected and given to @p on_done. Both are called from inside libcurl:
+    /// they may only take the bytes — no request on this client, which must
+    /// not be destroyed there either; one that throws ends the transfer
+    /// (@p on_fail).
     void perform(std::string_view url,
                  std::string_view method,
                  std::string_view content,
                  const std::vector<std::pair<std::string, std::string>>& headers,
                  DoneHandler on_done,
                  FailHandler on_fail,
-                 WriteHandler on_write = {});
+                 WriteHandler on_write = {},
+                 ChunkHandler on_chunk = {});
 
     /// Convenience: async GET.
     void get(std::string_view url,

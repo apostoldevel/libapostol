@@ -32,7 +32,8 @@ FetchClient::Backend FetchClient::active_backend() const
 
 void FetchClient::request(std::string_view method, std::string_view url,
                           std::string_view body, const Headers& headers,
-                          DoneHandler on_done, ErrorHandler on_error)
+                          DoneHandler on_done, ErrorHandler on_error,
+                          ChunkHandler on_chunk)
 {
 #ifdef WITH_CURL
     if (curl_) {
@@ -42,10 +43,12 @@ void FetchClient::request(std::string_view method, std::string_view url,
             },
             [on_error = std::move(on_error)](int /*code*/, std::string_view err) {
                 on_error(err);
-            });
+            },
+            /*on_write=*/{}, std::move(on_chunk));
         return;
     }
 #endif
+    (void)on_chunk;     // HttpClient has no such hook
     http_->request(method, url, body, headers,
         [on_done = std::move(on_done)](HttpClientResponse r) {
             on_done({r.status_code, std::move(r.body), std::move(r.headers)});
