@@ -87,14 +87,17 @@ void BotSession::failed(std::string why)
     if (log == nullptr)
         return;
 
+    // A refused session stays until the next one is obtained, and the others with it.
+    const std::string_view state = valid() ? "a refused session is not replaced" : "no session";
+
     try {
         if (line == detail::SignInReport::Line::reason)
-            log->error("BotSession [{}]: no session — sign-in as client '{}' failed: {}; "
-                       "retried every {} s", agent_, client_id_, last_error_,
+            log->error("BotSession [{}]: {} — sign-in as client '{}' failed: {}; "
+                       "retried every {} s", agent_, state, client_id_, last_error_,
                        k_retry_interval.count());
         else
-            log->error("BotSession [{}]: still no session — {} failed sign-in attempts as "
-                       "client '{}', the last: {}", agent_, report_.failures(), client_id_,
+            log->error("BotSession [{}]: still {} — {} failed sign-in attempts as "
+                       "client '{}', the last: {}", agent_, state, report_.failures(), client_id_,
                        last_error_);
     } catch (...) {}
 }
@@ -124,10 +127,10 @@ void BotSession::obtained()
 
 void BotSession::refresh_if_needed()
 {
-    if (valid() || refreshing_)
+    if ((valid() && !renew_) || refreshing_)
         return;
 
-    // Throttle retries on error
+    // Throttle retries on error and after a refusal
     auto now = std::chrono::steady_clock::now();
     if (now < retry_at_)
         return;
@@ -229,6 +232,7 @@ void BotSession::refresh_if_needed()
                     return std::find(sessions_.begin(), sessions_.end(), s) == sessions_.end();
                 });
                 expiry_ = std::chrono::steady_clock::now() + k_refresh_interval;
+                renew_  = false;
                 obtained();
             } else {
                 // Say which step came back empty. "Signed in" is true only when
@@ -392,7 +396,7 @@ void BotSession::execute_action(std::string_view session,
                     on_accepted(held);
                 else if (state != nullptr && k_refused_state == state) {
                     const char* raw = results[0].error_message();
-                    on_refused(held, raw != nullptr ? raw : "");
+                    refused(held, raw != nullptr ? raw : "");
                 }
             }
             if (on_result)
@@ -404,7 +408,7 @@ void BotSession::execute_action(std::string_view session,
         error_handler =
             [this, alive, held, on_error = std::move(on_error)](std::string_view error) {
                 if (!alive.expired() && error.find(k_refused_text) != std::string_view::npos)
-                    on_refused(held, error);
+                    refused(held, error);
                 on_error(error);
             };
     }
@@ -413,10 +417,11 @@ void BotSession::execute_action(std::string_view session,
     pool_.execute(sql, std::move(result_handler), std::move(error_handler), /*quiet=*/true, retry);
 }
 
-// ─── on_refused / on_accepted ────────────────────────────────────────────────
+// ─── refused / on_accepted ───────────────────────────────────────────────────
 //
 // A refused session does not mend by being asked again, and every caller that
-// tries an action under it gets the refusal. One line per session, the first
+// uses it gets the refusal: a held one is replaced by the next sign-in, which may
+// answer the same session again. One line per session, the first
 // time; one more when it is accepted again. Acceptance is seen only in a batch
 // delivered as a result: one that fails after the check reaches an error
 // handler as text, which does not tell a failed action from a lost connection,
@@ -452,21 +457,29 @@ constexpr std::size_t k_refused_kept = 64;
 
 } // namespace
 
-void BotSession::on_refused(const std::string& session, std::string_view error)
+void BotSession::refused(std::string_view session, std::string_view why)
 {
+    const auto it = std::find(sessions_.begin(), sessions_.end(), session);
+    if (it != sessions_.end()) {
+        renew_ = true;
+        // No sooner than the pause after the sign-in that answered it: one that
+        // is refused from the start must not cost a sign-in per heartbeat.
+        const auto signed_in = expiry_ - k_refresh_interval;
+        retry_at_ = std::max(retry_at_, signed_in + k_retry_interval);
+    }
+
     if (std::find(refused_.begin(), refused_.end(), session) != refused_.end())
         return;
     if (refused_.size() >= k_refused_kept)
         return;
 
-    refused_.push_back(session);
+    refused_.emplace_back(session);
 
     Logger* log = EventLoop::diagnostics();
     if (log == nullptr)
         return;
 
-    const auto reason = refusal_reason(error);
-    const auto it     = std::find(sessions_.begin(), sessions_.end(), session);
+    const auto reason = refusal_reason(why);
 
     try {
         if (it == sessions_.end())
@@ -522,6 +535,7 @@ void BotSession::sign_out()
     sessions_.clear();
     refused_.clear();
     expiry_ = {};
+    renew_  = false;
 }
 
 } // namespace apostol

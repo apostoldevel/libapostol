@@ -118,7 +118,8 @@ public:
 
 #ifdef WITH_DB_PLATFORM
 
-    /// Call from heartbeat(). Refreshes session if expired or not yet obtained.
+    /// Call from heartbeat(). Refreshes session if expired, refused (see
+    /// refused()) or not yet obtained.
     /// Mirrors v1: login → get_session → signout(login_session).
     ///
     /// An attempt that fails — no credentials set, the batch refused or lost on
@@ -130,7 +131,8 @@ public:
     void refresh_if_needed();
 
     /// Why the last failed attempt obtained no session; empty until one fails and
-    /// again once a session is obtained. An attempt that signed in but found no
+    /// again once a session is obtained. After refused() it may be set while
+    /// valid() is true: the sessions held stay until new ones are obtained. An attempt that signed in but found no
     /// session in any scope is a failed one: it sets this, is written to the log
     /// and is retried no sooner than k_retry_interval later.
     ///
@@ -162,7 +164,7 @@ public:
     /// A session api.authorize does not accept stops the batch before the action
     /// (k_refused_state): the action is not executed, and the refusal reaches
     /// on_error, or on_result as a failed first result when on_error is empty. The
-    /// first refusal of each session is written to the diagnostics log once.
+    /// refusal is reported to refused().
     void execute_action(std::string_view session,
                         const std::string& id, std::string_view action,
                         PgQuery::ResultHandler    on_result,
@@ -176,6 +178,18 @@ public:
                         PgQuery::ResultHandler    on_result,
                         PgQuery::ExceptionHandler on_error,
                         PgRetry                   retry = PgRetry::never);
+
+    /// Report that api.authorize refused @p session to the caller's own statement;
+    /// @p why is the database's message. Call it with the session the statement was
+    /// sent with, not with session() at the time of the answer.
+    ///
+    /// A session held here is asked for again at the next refresh_if_needed(), at
+    /// the earliest k_retry_interval after the last sign-in: a session refused
+    /// again and again costs one sign-in per interval. Until the new ones arrive
+    /// sessions() keeps the old: the other scopes go on working. The refusal of a
+    /// session no longer held — a late answer — asks for nothing. The first refusal
+    /// of each session is written to the diagnostics log once.
+    void refused(std::string_view session, std::string_view why);
 
 #endif // WITH_DB_PLATFORM
 
@@ -199,12 +213,14 @@ private:
     std::string          last_error_;
     detail::SignInReport report_;
 
+    // A session held was refused: sign in again though the time has not run out.
+    bool renew_{false};
+
     // Sessions whose refusal by api.authorize has been written to the log.
     std::vector<std::string> refused_;
 
     void failed(std::string why);
     void obtained();
-    void on_refused(const std::string& session, std::string_view error);
     void on_accepted(const std::string& session);
 #endif
 

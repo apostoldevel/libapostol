@@ -14,7 +14,13 @@
 //      on_error — or on_result as a failed first result, TS401, without one —
 //      and the log holds one line for the session however often it is refused;
 //      an accepted session runs the action as before, and a refused one
-//      accepted later is written as such once.
+//      accepted later is written as such once;
+//   6. a refusal reported for a session held: one new sign-in, no sooner than
+//      the retry pause after the last one, the old sessions kept until it
+//      answers; for a session no longer held: no sign-in; a session refused
+//      after every sign-in: one sign-in per pause; a sign-in that fails after
+//      a refusal is tried again after the pause; a refusal seen by
+//      execute_action does the same.
 //
 // A child process plays a server: the sign-in batch is answered by the case its
 // client id names ("case<N>"), each one counted on a pipe; daemon.token answers
@@ -163,6 +169,7 @@ const std::vector<std::vector<std::string>> k_sessions{
 };
 
 constexpr std::size_t k_login_null = 3;
+constexpr std::size_t k_login_new  = 4;   // "new-1", "new-2", … by sign-in; the third finds none
 
 // "bot-s2" is refused by api.authorize for this many action batches.
 constexpr int k_refusals = 4;
@@ -194,7 +201,7 @@ void answer_action(int fd, int count_fd, const std::string& m, int& refusals)
     const auto check  = m.find("RAISE EXCEPTION USING ERRCODE = ''TS401''");
     const bool checked = check != std::string::npos && check < action;
     const bool stranger = m.find("stranger") != std::string::npos;
-    const bool refused = stranger || (m.find("bot-s2") != std::string::npos && refusals < k_refusals);
+    const bool refused = stranger || m.find("refuse'") != std::string::npos || (m.find("bot-s2") != std::string::npos && refusals < k_refusals);
 
     if (m.find(k_odd_quoted) != std::string::npos)
         write_all(count_fd, "Q");
@@ -220,6 +227,7 @@ void answer_action(int fd, int count_fd, const std::string& m, int& refusals)
 [[noreturn]] void serve(int listen_fd, int count_fd)
 {
     int refusals = 0;
+    int fresh    = 0;
 
     for (;;) {
         const int fd = ::accept(listen_fd, nullptr, nullptr);
@@ -254,10 +262,15 @@ void answer_action(int fd, int count_fd, const std::string& m, int& refusals)
             if (m.find("api.login(") != std::string::npos && at != std::string::npos) {
                 const std::size_t n = std::stoul(m.substr(at + 5));
                 write_all(count_fd, "L");
+                std::vector<std::string> sessions;
+                if (n == k_login_new) {
+                    if (++fresh != 3)
+                        sessions.push_back("new-" + std::to_string(fresh));
+                } else if (n < k_sessions.size()) {
+                    sessions = k_sessions[n];
+                }
                 write_all(fd, (n == k_login_null ? null_row() : result({R"({"session":"login-s"})"}))
-                                  + result(n < k_sessions.size() ? k_sessions[n]
-                                                                 : std::vector<std::string>{})
-                                  + k_ready);
+                                  + result(sessions) + k_ready);
             } else if (m.find("api.execute_object_action(") != std::string::npos) {
                 answer_action(fd, count_fd, m, refusals);
             } else if (m.find("daemon.token(") != std::string::npos) {
@@ -556,6 +569,121 @@ void refused_action(Server& srv)
     EventLoop::unset_diagnostics(&diag);
 }
 
+// ─── 6. a refusal reported ──────────────────────────────────────────────────
+
+// Heartbeats of @p span, one a second; the sign-ins they cost.
+int heartbeats(EventLoop& loop, BotSession& bot, Server& srv, std::chrono::seconds span)
+{
+    for (auto t = 0s; t < span; t += 1s) {
+        bot.refresh_if_needed();
+        loop.run_for(50ms);
+        g_offset += 950ms;
+    }
+    loop.run_for(200ms);
+    return srv.logins();
+}
+
+void refusal_reported(Server& srv)
+{
+    std::string said;
+    Logger      diag;
+    diag.add_target(std::make_unique<Capture>(&said));
+    EventLoop::set_diagnostics(&diag);
+
+    {
+        EventLoop loop;
+        PgPool    pool{loop, srv.conninfo, 1, 1};
+        pool.set_reset({});
+        pool.start();
+
+        BotSession bot(pool, "BotSessionTest/1.0", "127.0.0.1");
+        bot.set_credentials("case4", "secret");
+        round(loop, bot);
+        check(srv.logins() == 1 && bot.session() == "new-1", "refusal: signed in");
+        check(heartbeats(loop, bot, srv, 30s) == 0, "no refusal: no new sign-in");
+
+        said.clear();
+        bot.refused("new-1", "Session code not found.");
+        bot.refused("new-1", "Session code not found.");
+        check(bot.valid() && bot.session() == "new-1", "refused: the sessions are kept until the sign-in");
+        check(occurrences(said, "session 1 of 1 is refused") == 1
+                  && said.find("Session code not found.") != std::string::npos
+                  && said.find("new-1") == std::string::npos,
+              "refused: one line in the log, with the reason and without the code");
+        bot.refresh_if_needed();
+        loop.run_for(300ms);
+        check(srv.logins() == 1 && bot.session() == "new-2", "refused: a new session at the next refresh");
+
+        bot.refused("new-1", "Session code not found.");
+        check(heartbeats(loop, bot, srv, 30s) == 0 && bot.session() == "new-2",
+              "a late refusal of the old session: no sign-in");
+
+        // The third sign-in finds no session, the fourth does.
+        bot.refused("new-2", "Session code not found.");
+        said.clear();
+        check(heartbeats(loop, bot, srv, 8s) == 1 && !bot.last_error().empty(),
+              "the sign-in after a refusal fails: not repeated within the pause");
+        check(bot.valid() && bot.session() == "new-2",
+              "the sign-in after a refusal fails: the session held stays");
+        check(said.find("a refused session is not replaced") != std::string::npos
+                  && said.find("no session —") == std::string::npos,
+              "the sign-in after a refusal fails: the log does not say there is no session");
+        check(heartbeats(loop, bot, srv, 8s) == 1 && bot.session() == "new-4" && bot.last_error().empty(),
+              "the sign-in after a refusal fails: repeated after the pause");
+
+        // Refused again while the sign-in is on its way: that one is enough.
+        g_offset += 11s;
+        bot.refused("new-4", "Session code not found.");
+        bot.refresh_if_needed();
+        bot.refused("new-4", "Session code not found.");
+        bot.refresh_if_needed();
+        check(heartbeats(loop, bot, srv, 30s) == 1 && bot.session() == "new-5",
+              "refused with the sign-in in flight: one sign-in");
+
+        bot.sign_out();
+        bot.refused("new-5", "Session code not found.");
+        check(!bot.valid(), "signed out: a late refusal changes nothing");
+    }
+
+    {
+        EventLoop loop;
+        PgPool    pool{loop, srv.conninfo, 1, 1};
+        pool.set_reset({});
+        pool.start();
+
+        BotSession bot(pool, "BotSessionTest/1.0", "127.0.0.1");
+        bot.set_credentials("case0", "secret");
+        round(loop, bot);
+        srv.logins();
+
+        // The same session from every sign-in, refused on every heartbeat.
+        said.clear();
+        int logins = 0;
+        for (int i = 0; i < 60; ++i) {
+            bot.refused("bot-s1", "Session code verification failed.");
+            logins += heartbeats(loop, bot, srv, 1s);
+        }
+        check(logins >= 4 && logins <= 6,
+              "refused after every sign-in: one sign-in per pause (" + std::to_string(logins) + " in 60 s)");
+        check(occurrences(said, "is refused") == 1, "refused after every sign-in: one line in the log");
+
+        g_offset += 11s;
+        heartbeats(loop, bot, srv, 1s);
+        srv.logins();
+        g_offset += 11s;
+        Outcome out;
+        act(loop, bot, "stranger", out);
+        check(heartbeats(loop, bot, srv, 2s) == 0, "action under a session not held refused: no sign-in");
+        bot.execute_action("bot-s2", "00000000-0000-0000-0000-000000000001", "refuse",
+                           [](std::vector<PgResult>) {}, [](std::string_view) {});
+        loop.run_for(200ms);
+        check(srv.take('R') == 2 && heartbeats(loop, bot, srv, 2s) == 1,
+              "action under a held session refused: a new sign-in");
+    }
+
+    EventLoop::unset_diagnostics(&diag);
+}
+
 // ─── 3, 4. the owner gone with a request in flight ──────────────────────────
 //
 // Run in a child: the object is built in a buffer, destroyed, and the buffer
@@ -644,6 +772,7 @@ int main()
 
     sign_in(srv);
     refused_action(srv);
+    refusal_reported(srv);
     owner_gone(srv);
 
     if (g_failed) {
